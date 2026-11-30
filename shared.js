@@ -1,8 +1,14 @@
 export const DEFAULT_DELAY = 30;
-export const MAX_DELAY = 60;
+export const STANDARD_MAX_DELAY = 60;
+export const MAX_DELAY = 150;
 export const CHANNEL = "live-audio-sync";
 export const AV_CHANNEL = sessionId => `live-audio-sync-av-${sessionId}`;
 export const normalizeMode = mode => mode === "av" ? "av" : "audio";
+export const normalizeDelayRange = range => range === "extended" ? "extended" : "default";
+export const delayRangeMax = range => range === "extended" ? MAX_DELAY : STANDARD_MAX_DELAY;
+export const delayRangeStep = range => range === "extended" ? 0.5 : 0.1;
+export const effectiveDelayRange = (range, delay) => delay > STANDARD_MAX_DELAY ? "extended" : normalizeDelayRange(range);
+export const formatBadgeDelay = delay => `${delay >= 100 ? Math.round(delay) : delay}s`;
 export const ACTIVE_PHASES = new Set(["capturing", "running", "interrupted"]);
 
 export function normalizeDelay(value) {

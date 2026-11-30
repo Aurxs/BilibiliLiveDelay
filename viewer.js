@@ -1,4 +1,7 @@
-import { AV_CHANNEL, CHANNEL, MAX_DELAY } from "./shared.js";
+import {
+  AV_CHANNEL, CHANNEL, STANDARD_MAX_DELAY,
+  delayRangeMax, delayRangeStep, effectiveDelayRange, normalizeDelayRange,
+} from "./shared.js";
 import { AVPlayback } from "./av-playback.js";
 import { VIDEO_PRESETS, videoMime } from "./video-options.js";
 
@@ -9,6 +12,8 @@ let configured = false;
 let lastReport = 0;
 let ended = false;
 let previewing = false;
+let currentDelay = 30;
+let savedRange = "default";
 let format = {}, fps = null, sampleTime = performance.now(), sampleFrames = 0;
 const playback = new AVPlayback($("video"), {
   onStatus: state => {
@@ -35,13 +40,38 @@ const playback = new AVPlayback($("video"), {
 });
 
 const stepButtons = document.querySelectorAll("button[data-step]");
+const rangeButtons = document.querySelectorAll(".range-switch button[data-range]");
+chrome.storage.local.get("delayRange").then(({ delayRange }) => {
+  savedRange = normalizeDelayRange(delayRange);
+  if (!previewing) showDelay(currentDelay);
+}).catch(() => {});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.delayRange) {
+    savedRange = normalizeDelayRange(changes.delayRange.newValue);
+    if (!previewing) showDelay(currentDelay);
+  }
+});
+
+function applyRangeUI(value) {
+  const range = effectiveDelayRange(savedRange, value);
+  const max = delayRangeMax(range);
+  const slider = $("delay-slider");
+  slider.max = String(max);
+  slider.step = String(delayRangeStep(range));
+  $("range-max-label").textContent = `${max} 秒`;
+  for (const button of rangeButtons) button.setAttribute("aria-pressed", String(button.dataset.range === range));
+  return max;
+}
+
 function showDelay(value) {
+  currentDelay = value;
+  const max = applyRangeUI(value);
   const seconds = value.toFixed(1);
   $("delay-value").textContent = seconds;
   $("delay-toggle").setAttribute("aria-label", `目标延迟 ${seconds} 秒，延迟与画质设置`);
   $("delay-slider").value = value;
   $("delay-slider").setAttribute("aria-valuetext", `${seconds} 秒`);
-  for (const button of stepButtons) button.disabled = Number(button.dataset.step) < 0 ? value === 0 : value === MAX_DELAY;
+  for (const button of stepButtons) button.disabled = Number(button.dataset.step) < 0 ? value <= 0 : value >= max;
 }
 
 function showQuality(quality) {
@@ -65,6 +95,16 @@ async function send(type, options) {
   }
 }
 
+for (const button of rangeButtons) button.addEventListener("click", () => {
+  savedRange = normalizeDelayRange(button.dataset.range);
+  void chrome.storage.local.set({ delayRange: savedRange }).catch(() => {});
+  if (savedRange === "default" && playback.delay > STANDARD_MAX_DELAY) {
+    showDelay(STANDARD_MAX_DELAY);
+    void send("DELAY", { delay: STANDARD_MAX_DELAY });
+  } else {
+    showDelay(currentDelay);
+  }
+});
 for (const button of stepButtons) button.addEventListener("click", () => {
   void send("DELAY", { step: Number(button.dataset.step) });
 });

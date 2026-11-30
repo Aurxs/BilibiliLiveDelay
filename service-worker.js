@@ -1,4 +1,4 @@
-import { CHANNEL, DEFAULT_DELAY, normalizeDelay, normalizeMode, idleState, errorText, withTimeout } from "./shared.js";
+import { CHANNEL, DEFAULT_DELAY, formatBadgeDelay, normalizeDelay, normalizeMode, idleState, errorText, withTimeout } from "./shared.js";
 import { videoOptions } from "./video-options.js";
 import { locatePlayer, releaseLocator } from "./player-locator.js";
 
@@ -64,7 +64,7 @@ async function removeLocator(state) {
 
 async function remember(state) {
   await chrome.storage.session.set({ lastState: state });
-  const text = state.active ? (state.phase === "capturing" ? "…" : state.phase === "interrupted" ? "~" : `${state.delay}s`)
+  const text = state.active ? (state.phase === "capturing" ? "…" : state.phase === "interrupted" ? "~" : formatBadgeDelay(state.delay))
     : state.phase === "error" || state.phase === "interrupted" ? "!" : "";
   await Promise.all([
     chrome.action.setBadgeText({ text }),

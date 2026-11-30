@@ -137,8 +137,8 @@ test("only the current viewer can adjust the shared settings, including rapid re
   await f.load();
   await Promise.all([send("DELAY", { step: 0.1 }), send("DELAY", { step: 0.1 }), send("DELAY", { step: -0.5 })]);
   assert.equal(f.local.delay, 29.7);
-  assert.equal((await send("DELAY", { delay: 60 })).state.delay, 60);
-  assert.equal((await send("DELAY", { step: 0.5 })).state.delay, 60);
+  assert.equal((await send("DELAY", { delay: 150 })).state.delay, 150);
+  assert.equal((await send("DELAY", { step: 0.5 })).state.delay, 150);
   assert.equal((await send("QUALITY", { quality: "1080p60" })).state.sessionId, state.sessionId);
   assert.deepEqual(f.local.videoOptions, { region: "player", quality: "1080p60" });
   assert.equal(f.captures(), 1);
@@ -147,7 +147,7 @@ test("only the current viewer can adjust the shared settings, including rapid re
   await f.message("STOP");
   await f.message("START", { tabId: 8, mode: "av" });
   assert.equal((await send("DELAY", { step: -0.1 })).ok, false);
-  assert.equal(f.local.delay, 60);
+  assert.equal(f.local.delay, 150);
 });
 
 test("late stopped event does not end a new active capture; real closure releases document", async () => {

@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { AudioEngine } from "../audio-engine.js";
 import { DelayGraph } from "../audio-graph.js";
-import { normalizeDelay, withTimeout } from "../shared.js";
+import {
+  MAX_DELAY, STANDARD_MAX_DELAY, delayRangeMax, delayRangeStep,
+  effectiveDelayRange, formatBadgeDelay, normalizeDelay, withTimeout,
+} from "../shared.js";
 
 class Param {
   constructor() { this.value = 0; this.calls = []; }
@@ -31,7 +34,7 @@ class Context extends EventTarget {
   async resume() { this.state = "running"; }
   async close() { this.state = "closed"; this.log.push("context:close"); }
   createMediaStreamSource() { this.source = new Node(this.log, "source"); return this.source; }
-  createDelay(max) { assert.equal(max, 60); const node = new Node(this.log, "delay"); node.delayTime = new Param(); return node; }
+  createDelay(max) { assert.equal(max, MAX_DELAY); const node = new Node(this.log, "delay"); node.delayTime = new Param(); return node; }
   createGain() { const node = new Node(this.log, "gain"); node.gain = new Param(); return node; }
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -53,10 +56,21 @@ function fixture(getStream) {
   return { engine, context, track, log, captures: () => captures };
 }
 
-test("0–60 seconds clamp, 0.1 precision, invalid settings rejected", () => {
+test("0–150 seconds clamp, 0.1 precision, range helpers and invalid settings rejected", () => {
   assert.equal(normalizeDelay(-1), 0);
-  assert.equal(normalizeDelay(61), 60);
+  assert.equal(normalizeDelay(151), 150);
+  assert.equal(normalizeDelay(95.5), 95.5);
   assert.equal(normalizeDelay(30.14), 30.1);
+  assert.equal(effectiveDelayRange("default", 30), "default");
+  assert.equal(effectiveDelayRange("default", 60.1), "extended");
+  assert.equal(effectiveDelayRange("extended", 30), "extended");
+  assert.equal(delayRangeMax("default"), STANDARD_MAX_DELAY);
+  assert.equal(delayRangeMax("extended"), MAX_DELAY);
+  assert.equal(delayRangeStep("default"), 0.1);
+  assert.equal(delayRangeStep("extended"), 0.5);
+  assert.equal(formatBadgeDelay(30.5), "30.5s");
+  assert.equal(formatBadgeDelay(120.4), "120s");
+  assert.equal(formatBadgeDelay(120.6), "121s");
   for (const value of [NaN, Infinity, "30", null]) assert.throws(() => normalizeDelay(value));
 });
 

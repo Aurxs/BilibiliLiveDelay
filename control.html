@@ -18,9 +18,15 @@
       <div class="status-line" role="status" aria-live="polite">
         <span id="status-dot" class="dot"></span><span id="status-label">未启动</span>
       </div>
-      <p id="status-detail" class="detail">点击开始延迟，捕获当前网页的音频。</p>
+      <p id="status-detail" class="detail" hidden></p>
     </section>
-    <div class="mode-row"><label for="mode">延迟模式</label><select id="mode"><option value="audio">纯音频</option><option value="av">音画一起</option></select></div>
+    <div class="mode-row">
+      <span>延迟模式</span>
+      <div id="mode" class="segmented-switch" role="group" aria-label="延迟模式">
+        <button type="button" data-mode="audio" aria-pressed="true">纯音频</button>
+        <button type="button" data-mode="av" aria-pressed="false">音画一起</button>
+      </div>
+    </div>
     <section id="video-settings" class="card" aria-label="音画采集设置" hidden>
       <div class="video-fields">
         <label>采集范围<select id="region"><option value="player">自动识别播放器</option><option value="manual">手动框选</option><option value="tab">整个标签页</option></select></label>
@@ -28,15 +34,25 @@
       </div>
       <button id="pick-region" class="text-button" hidden>框选当前网页的视频区域</button>
       <p id="video-format" class="footnote" hidden></p>
-      <p class="footnote">播放中可在播放页切换画质。</p>
     </section>
     <section class="card delay-card" aria-label="延迟设置">
-      <div class="delay-header"><label for="delay-slider">目标延迟</label><button id="reset" class="text-button">恢复 30 秒</button></div>
-      <div class="readout"><output id="delay-value" for="delay-slider">30.0</output><span>秒</span></div>
+      <div class="delay-header">
+        <label for="delay-slider">目标延迟</label>
+        <div class="range-switch segmented-switch" role="group" aria-label="延迟量程">
+          <button type="button" data-range="default" aria-pressed="true">默认</button>
+          <button type="button" data-range="extended" aria-pressed="false">长延迟</button>
+        </div>
+      </div>
+      <div class="readout"><input id="delay-value" type="text" inputmode="decimal" value="30.0" aria-label="目标延迟数值，单位秒"><span>秒</span></div>
       <input id="delay-slider" type="range" min="0" max="60" step="0.1" value="30" aria-label="目标延迟，单位秒">
-      <div class="range-labels"><span>0 秒</span><span>60 秒</span></div>
-      <div class="fine-controls"><button id="decrease">−0.5s</button><button id="increase">+0.5s</button></div>
-      <p class="footnote">增加延迟会暂停输出并倒计时恢复；减少延迟会跳到已有缓冲。松开滑块后应用。</p>
+      <div class="range-labels"><span>0 秒</span><span id="range-max-label">60 秒</span></div>
+      <div class="fine-controls">
+        <button type="button" data-step="-0.5">−0.5s</button>
+        <button type="button" data-step="-0.1">−0.1s</button>
+        <button type="button" data-step="0.1">+0.1s</button>
+        <button type="button" data-step="0.5">+0.5s</button>
+      </div>
+      <p id="long-delay-hint" class="footnote hint" hidden>超过 60 秒建议使用 720p，避免超出浏览器缓存上限。</p>
     </section>
     <p id="error" class="error" role="alert" hidden></p>
     <div class="actions"><button id="start" class="primary">开始延迟</button><button id="stop" class="secondary" disabled>停止延迟</button></div>

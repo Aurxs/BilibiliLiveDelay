@@ -18,9 +18,15 @@
         <button data-step="0.5" aria-label="增加 0.5 秒">+0.5</button>
       </div>
       <div id="quick-settings" hidden>
-        <label for="delay-slider">目标延迟</label>
+        <div class="settings-header">
+          <label for="delay-slider">目标延迟</label>
+          <div class="range-switch" role="group" aria-label="延迟量程">
+            <button type="button" data-range="default" aria-pressed="true">默认</button>
+            <button type="button" data-range="extended" aria-pressed="false">长延迟</button>
+          </div>
+        </div>
         <input id="delay-slider" type="range" min="0" max="60" step="0.1">
-        <div class="range-ends" aria-hidden="true"><span>0 秒</span><span>60 秒</span></div>
+        <div class="range-ends" aria-hidden="true"><span>0 秒</span><span id="range-max-label">60 秒</span></div>
         <div class="quality-row"><label for="quality">画质</label><select id="quality"></select></div>
       </div>
       <div id="control-error" role="alert" hidden></div>

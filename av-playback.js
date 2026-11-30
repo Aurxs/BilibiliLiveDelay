@@ -1,7 +1,7 @@
-import { normalizeDelay } from "./shared.js";
+import { MAX_DELAY, normalizeDelay } from "./shared.js";
 
 export const SAFETY_BUFFER = 0.75;
-export const RETAIN_SECONDS = 75;
+export const RETAIN_SECONDS = MAX_DELAY + 15;
 
 // Every src/currentTime operation here belongs to OUR extension video element.
 // Source website elements are never accessed by the extension.
