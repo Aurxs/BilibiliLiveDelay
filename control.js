@@ -3,6 +3,7 @@ import {
   delayRangeMax, delayRangeStep, effectiveDelayRange, idleState, normalizeDelay, normalizeDelayRange,
 } from "./shared.js";
 import { videoOptions } from "./video-options.js";
+import { checkForUpdate } from "./release-update.js";
 
 const $ = id => document.getElementById(id);
 const modeButtons = document.querySelectorAll("#mode button[data-mode]");
@@ -265,6 +266,7 @@ async function refresh() {
 
 // Poll only while this UI is open. Audio playback never depends on this timer.
 void refresh();
+void checkForUpdate($("update-link")).catch(() => {});
 const refreshTimer = setInterval(() => { void refresh(); }, 250);
 window.addEventListener("pagehide", () => {
   commitDelayInput();

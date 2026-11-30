@@ -9,8 +9,17 @@
 <body class="toolbar-popup">
   <main>
     <header>
-      <div class="app-mark" aria-hidden="true">≈</div>
+      <svg width="36" height="36" viewBox="0 0 52 52" aria-hidden="true">
+        <defs>
+          <linearGradient id="logo-blue" x2="1" y2="1">
+            <stop stop-color="#468cf5"/><stop offset="1" stop-color="#2454c9"/>
+          </linearGradient>
+        </defs>
+        <rect width="52" height="52" rx="15" fill="url(#logo-blue)"/>
+        <path d="M13 20c5-8 12 8 20 0s7-2 7-2M13 33c5-8 12 8 20 0s7-2 7-2" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/>
+      </svg>
       <div><h1>Live Audio Sync</h1><p>直播音画同步</p></div>
+      <a id="update-link" href="https://github.com/Aurxs/BilibiliLiveDelay/releases/latest" target="_blank" rel="noopener noreferrer" hidden>更新插件</a>
     </header>
     <section class="card target">
       <span class="eyebrow">捕获标签页</span>

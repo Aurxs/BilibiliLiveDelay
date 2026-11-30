@@ -60,7 +60,7 @@ Chrome 原生 tabCapture 在采集期间抑制该标签页的直接声音。因�
 
 Offscreen 使用 **USER_MEDIA**，与官方 tabCapture 示例一致，它实际负责 `getUserMedia()` 流；不用有「无音频 30 秒后关闭」规则的 AUDIO_PLAYBACK 文档，避免初始 30～60 秒缓冲或静音时丢失采集。AudioContext、DelayNode 和本地健康检查均在 Offscreen；Service Worker 不处理样本、不维持心跳，休眠不影响音频。Popup 只发消息；关闭面板不触发停止。Worker 重启后从现有 Offscreen 查询真实状态，而不是根据缓存重建采集。配置 default_popup 后没有注册 action.onClicked，避免 Chrome 不触发该事件造成失效。
 
-权限为 `activeTab`、`tabCapture`、`offscreen`、`storage`、`scripting`。新增 scripting 仅配合点击图标时的 activeTab 授权，只读定位当前播放器区域及卸载定位观察器；不写网页 DOM、CSS 或媒体状态，不调用源播放器 play/pause/load，不读取直播地址、不发起站点网络请求。没有持久站点访问权限、自动 content_scripts、tabs 权限、网络拦截、跨站请求、遥测或录音文件。`chrome.tabs` 基础操作不要求 tabs 权限。Popup 由 Chrome 原生 action 管理，Offscreen 通过 `runtime.getContexts()` 查找。本地 storage 保存目标延迟、模式及视频选择；session 保存会话状态、手动区域，以及框选期间的一张临时截图。不存储音视频流 ID 或直播媒体数据。
+权限为 `activeTab`、`tabCapture`、`offscreen`、`storage`、`scripting`。新增 scripting 仅配合点击图标时的 activeTab 授权，只读定位当前播放器区域及卸载定位观察器；不写网页 DOM、CSS 或媒体状态，不调用源播放器 play/pause/load，不读取直播地址、不发起站点网络请求。没有持久站点访问权限、自动 content_scripts、tabs 权限、网络拦截、遥测或录音文件。打开面板时可通过 GitHub 的公开 Releases API 检查更新，结果缓存在本地。`chrome.tabs` 基础操作不要求 tabs 权限。Popup 由 Chrome 原生 action 管理，Offscreen 通过 `runtime.getContexts()` 查找。本地 storage 保存目标延迟、模式及视频选择；session 保存会话状态、手动区域，以及框选期间的一张临时截图。不存储音视频流 ID 或直播媒体数据。
 
 ## B 站兼容性边界
 

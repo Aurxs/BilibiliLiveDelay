@@ -9,7 +9,7 @@
 独立延迟浏览器标签页的声音，或同时延迟播放器画面与声音。
 专为 F1 双流观看场景制作，也适用于其他网页直播。
 
-[![Version](https://img.shields.io/badge/version-1.4.0-2769d3)](manifest.json)
+[![Version](https://img.shields.io/badge/version-1.5.0-2769d3)](manifest.json)
 [![Chrome](https://img.shields.io/badge/Chrome-116%2B-f0b429)](#quick-start)
 [![Manifest](https://img.shields.io/badge/Manifest-V3-6b5bd2)](manifest.json)
 [![License](https://img.shields.io/badge/license-MIT-27a46a)](LICENSE)
@@ -32,7 +32,7 @@
 
 它通过 Chrome 标签页捕获 API 获取浏览器输出，在本机完成缓冲与延迟播放。
 
-当前版本为 **[1.4.0](https://github.com/Aurxs/BilibiliLiveDelay/releases/tag/v1.4.0)**。
+当前版本为 **[1.5.0](https://github.com/Aurxs/BilibiliLiveDelay/releases/tag/v1.5.0)**。
 
 <a id="features"></a>
 
@@ -43,7 +43,7 @@
 | 🎧 纯音频延迟 | 保持 Chrome 原视频播放，只延后声音，与另一浏览器画面对齐 |
 | 🎬 音画一起延迟 | 在扩展播放页观看延后的声音与画面，支持全屏 |
 | ✂️ 播放器区域裁剪 | 自动定位可见播放器，排除网页导航和聊天区；也可手动框选 |
-| ⏱️ 0～60 秒 | 默认 30 秒，播放页支持 ±0.1 秒和 ±0.5 秒微调 |
+| ⏱️ 最长 150 秒延迟 | 默认量程为 0～60 秒，切换「长延迟」可调至 150 秒，也可点击秒数直接输入 |
 | 🔊 调节时保持正常音调 | 增加延迟暂停输出并倒计时恢复；减少延迟跳过已有缓冲 |
 | 🖥️ 四档目标画质 | 720p/30、720p/60、1080p/30、1080p/60 |
 | 🪟 工具栏控制面板 | 点击插件按钮调节；关闭面板后继续运行 |
@@ -175,10 +175,12 @@ Offscreen Document 承担采集和处理，控制面板关闭、Service Worker �
 | `activeTab` | 用户点击图标后临时授权当前标签页 |
 | `tabCapture` | 获取指定标签页的音频或音画 |
 | `offscreen` | 在独立扩展文档中处理采集流 |
-| `storage` | 保存设置与临时会话信息 |
+| `storage` | 保存设置、更新检查结果与临时会话信息 |
 | `scripting` | 只读定位播放器区域、管理定位观察器 |
 
 没有持久的全站访问权限、网络拦截、直播请求代理或遥测。不会读取直播流地址，也不修改源播放器的 `src`、`currentTime`、`playbackRate`、`crossOrigin`、音量或静音状态。
+
+打开面板时，插件会向 GitHub 查询最新正式版，结果缓存 6 小时。有新版时，点击右上角的「更新插件」即可在新标签页打开发行页。
 
 媒体数据仅存在于运行时内存，不保存录制文件；手动框选用的截图只暂存在本地 session storage，保存或关闭选择页后清除。
 
