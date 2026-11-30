@@ -14,6 +14,7 @@ async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = 
   let offscreen = false, engine = idleState(), captures = 0, starts = 0, closes = 0;
   let captureStatus = "active";
   const tab = { id: 8, title: "Local test", url: "https://example.test/", active: true, windowId: 1 };
+  const injections = [];
   const viewers = new Map();
   const removed = [];
   const storage = data => ({
@@ -50,7 +51,8 @@ async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = 
     storage: { local: storage(local), session: storage(session) },
     scripting: { executeScript: async options => {
       assert.deepEqual(options.target, { tabId: 8, frameIds: [0] });
-      assert.match(options.func.name, /^(locatePlayer|releaseLocator)$/);
+      assert.match(options.func.name, /^(locatePlayer|releaseLocator|pickElement|cancelElementPicker)$/);
+      injections.push({ name: options.func.name, args: options.args });
       return [{ result: options.func.name === "releaseLocator" ? undefined : {
         viewport: { width: 1600, height: 1000 }, rect: { x: 0.1, y: 0.1, width: 0.75, height: 0.675 } } }];
     } },
@@ -72,7 +74,7 @@ async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = 
       if (!handled) resolve(undefined);
     });
   }
-  return { api, local, session, tab, viewers, removed, load, message, captures: () => captures, starts: () => starts, closes: () => closes, setCaptureStatus: value => { captureStatus = value; } };
+  return { api, local, session, tab, viewers, removed, injections, load, message, captures: () => captures, starts: () => starts, closes: () => closes, setCaptureStatus: value => { captureStatus = value; } };
 }
 
 test("popup starts its pinned tab; duplicate Start and worker restart keep the same capture", async () => {
@@ -210,4 +212,23 @@ test("video choices persist; running capture rejects changes; manual selection b
   assert.equal(f.session.manualCrop.tabId, 8);
   assert.deepEqual(f.session.manualCrop.rect, rect);
   assert.equal(f.session.cropPicker, undefined);
+});
+
+test("element picker prepares a region without starting capture or opening a viewer", async () => {
+  const f = await fixture();
+  await f.message("MODE", { mode: "av" });
+  await f.message("VIDEO_OPTIONS", { options: { region: "element" } });
+  const pick = () => f.message("ELEMENT_PICKER", { tabId: f.tab.id });
+  assert.equal((await pick()).state.active, false);
+  assert.equal((await f.message("CANCEL_ELEMENT_PICKER", { tabId: f.tab.id })).state.active, false);
+  assert.deepEqual(f.injections.map(call => call.name), ["pickElement", "cancelElementPicker"]);
+  assert.equal(f.captures(), 0);
+  assert.equal(f.viewers.size, 0);
+  await f.load();
+  const started = await f.message("START", { tabId: f.tab.id });
+  assert.equal(started.state.region, "element");
+  assert.equal(f.injections.at(-1).args[1], "element");
+  assert.equal(f.captures(), 1);
+  assert.equal((await pick()).ok, false);
+  await f.message("STOP");
 });

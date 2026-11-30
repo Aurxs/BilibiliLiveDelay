@@ -83,6 +83,12 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
   function read() {
     const vp = viewport();
     if (scope === "viewport") return { viewport: vp };
+    if (scope === "element") {
+      const box = globalThis.__liveAudioSyncElement?.bounds();
+      if (!box) throw new Error("请先选择当前网页中可见的组件。已移除或移出画面的组件需要重新选择。");
+      return { viewport: vp, rect: { x: box.left / vp.width, y: box.top / vp.height,
+        width: box.width / vp.width, height: box.height / vp.height }, label: "网页组件" };
+    }
     if (scope === "manual") {
       if (!manual || Math.abs(manual.viewport.width - vp.width) > 2 || Math.abs(manual.viewport.height - vp.height) > 2 ||
         Math.abs((manual.viewport.scrollX ?? vp.scrollX) - vp.scrollX) > 2 || Math.abs((manual.viewport.scrollY ?? vp.scrollY) - vp.scrollY) > 2) {
@@ -147,23 +153,38 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     } catch { close(); } // Extension reload can synchronously invalidate runtime.
   };
   const schedule = () => { if (!timer && !closed) timer = setTimeout(() => { timer = null; report(); }, 200); };
-  resize = new ResizeObserver(schedule);
-  resize.observe(document.documentElement);
-  if (observedVideo) resize.observe(observedVideo);
-  if (scope === "player" && tencent) watchFrame(tencentFrame());
-  const mutations = new MutationObserver(schedule);
-  mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
-  addEventListener("scroll", schedule, true);
-  addEventListener("resize", schedule);
-  document.addEventListener("resize", schedule, true); // Intrinsic video dimensions changed.
+  let interval, mutations;
+  if (scope === "element") {
+    // Transforms and layout shifts can move the selected box without resizing it.
+    interval = setInterval(report, 200);
+  } else {
+    resize = new ResizeObserver(schedule);
+    resize.observe(document.documentElement);
+    if (observedVideo) resize.observe(observedVideo);
+    if (scope === "player" && tencent) watchFrame(tencentFrame());
+    mutations = new MutationObserver(schedule);
+    mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+    addEventListener("scroll", schedule, true);
+    addEventListener("resize", schedule);
+    document.addEventListener("resize", schedule, true); // Intrinsic video dimensions changed.
+  }
+  function leave() {
+    close();
+    if (scope === "element") {
+      try {
+        void chrome.runtime.sendMessage({ channel: "live-audio-sync", target: "worker", type: "REGION_CHANGED",
+          sessionId, error: "源网页已离开，请重新选择组件。" }).catch(() => {});
+      } catch { /* Extension already unloaded. */ }
+    }
+  }
   function close() {
-    closed = true; clearTimeout(timer); watchFrame(null); resize.disconnect(); mutations.disconnect();
+    closed = true; clearTimeout(timer); clearInterval(interval); watchFrame(null); resize?.disconnect(); mutations?.disconnect();
     removeEventListener("scroll", schedule, true); removeEventListener("resize", schedule);
     document.removeEventListener("resize", schedule, true);
-    removeEventListener("pagehide", close);
+    removeEventListener("pagehide", leave);
     if (globalThis.__liveAudioSyncLocator?.sessionId === sessionId) delete globalThis.__liveAudioSyncLocator;
   }
-  addEventListener("pagehide", close, { once: true });
+  addEventListener("pagehide", leave, { once: true });
   globalThis.__liveAudioSyncLocator = { sessionId, close };
   return initial;
 }

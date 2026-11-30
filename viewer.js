@@ -77,7 +77,7 @@ function showDelay(value) {
 function showQuality(quality) {
   format.quality = quality;
   $("quality").value = quality;
-  const region = format.region === "tab" ? "整个标签页" : format.region === "manual" ? "手动区域" : "播放器区域";
+  const region = ({ tab: "整个标签页", element: "网页组件", manual: "手动区域" })[format.region] || "播放器区域";
   $("title").textContent = `${format.tabTitle} · ${region} · ${VIDEO_PRESETS[quality].label}`;
 }
 

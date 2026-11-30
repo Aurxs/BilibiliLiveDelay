@@ -15,6 +15,7 @@ Offscreen 获取标签页的音频轨和视频轨，在本地用 WebCodecs 编�
 采集范围可以选择：
 
 - **自动识别播放器**优先选择直播主容器内的可见 video。B 站使用 `#live-player`，央视频使用 `.live-main-l-player`，企鹅体育使用 `#live-room-player`。腾讯体育比赛页从 `#live-box #liveIframe` 的同源文档中定位视频，并将画面边界映射到顶层视口。找不到容器时从页面选择最大可见视频。央视频、企鹅体育和腾讯体育按视频内容盒、原始尺寸以及 CSS 的 `object-fit` 和 `object-position` 计算实际画面边界。定位器观察视频元素尺寸、视频分辨率、滚动和元素替换。画面需完整显示在网页视口内，区域丢失或不完整会停止采集并提示重新启动。区域内的弹幕、控制条或其他遮挡仍会出现在输出里。跨域 iframe 内的播放器需用手动框选。
+- **点选网页组件**在顶层文档临时显示高亮层。点击后移除选择层，在扩展隔离环境保留选中元素。点击「开始延迟」时读取可见矩形，采集期间定期检查其位置和大小。元素完全离开视口、被移除或源页离开时结束本次采集。iframe 作为整体选择。
 - **手动框选**：先点击「框选当前网页的视频区域」，在扩展预览页拖出矩形，点击「使用这个区域」。回到源网页的插件面板点击开始。预览是当前标签页的一张本地截图，框选时尚未采集音画；截图只暂存于 session storage，保存或关闭选择页后清除。源网页滚动或窗口尺寸改变后要重新框选。手动区域只对当前标签页及 URL 生效。
 - **整个标签页**：保持原先的网页整体捕获方式。
 
@@ -60,7 +61,7 @@ Chrome 原生 tabCapture 在采集期间抑制该标签页的直接声音。因�
 
 Offscreen 使用 **USER_MEDIA**，与官方 tabCapture 示例一致，它实际负责 `getUserMedia()` 流；不用有「无音频 30 秒后关闭」规则的 AUDIO_PLAYBACK 文档，避免初始 30～60 秒缓冲或静音时丢失采集。AudioContext、DelayNode 和本地健康检查均在 Offscreen；Service Worker 不处理样本、不维持心跳，休眠不影响音频。Popup 只发消息；关闭面板不触发停止。Worker 重启后从现有 Offscreen 查询真实状态，而不是根据缓存重建采集。配置 default_popup 后没有注册 action.onClicked，避免 Chrome 不触发该事件造成失效。
 
-权限为 `activeTab`、`tabCapture`、`offscreen`、`storage`、`scripting`。新增 scripting 仅配合点击图标时的 activeTab 授权，只读定位当前播放器区域及卸载定位观察器；不写网页 DOM、CSS 或媒体状态，不调用源播放器 play/pause/load，不读取直播地址、不发起站点网络请求。没有持久站点访问权限、自动 content_scripts、tabs 权限、网络拦截、遥测或录音文件。打开面板时可通过 GitHub 的公开 Releases API 检查更新，结果缓存在本地。`chrome.tabs` 基础操作不要求 tabs 权限。Popup 由 Chrome 原生 action 管理，Offscreen 通过 `runtime.getContexts()` 查找。本地 storage 保存目标延迟、模式及视频选择；session 保存会话状态、手动区域，以及框选期间的一张临时截图。不存储音视频流 ID 或直播媒体数据。
+权限为 `activeTab`、`tabCapture`、`offscreen`、`storage`、`scripting`。新增 scripting 仅配合点击图标时的 activeTab 授权，显示并移除临时组件选择层、读取区域几何信息及卸载定位观察器。扩展不调用源播放器 play/pause/load，不读取直播地址、不发起站点网络请求。没有持久站点访问权限、自动 content_scripts、tabs 权限、网络拦截、遥测或录音文件。打开面板时可通过 GitHub 的公开 Releases API 检查更新，结果缓存在本地。`chrome.tabs` 基础操作不要求 tabs 权限。Popup 由 Chrome 原生 action 管理，Offscreen 通过 `runtime.getContexts()` 查找。本地 storage 保存目标延迟、模式及视频选择；session 保存会话状态、手动区域，以及框选期间的一张临时截图。不存储音视频流 ID 或直播媒体数据。
 
 ## B 站兼容性边界
 

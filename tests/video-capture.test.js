@@ -134,3 +134,35 @@ test('Tencent Sports maps the fitted video inside the match iframe into tab coor
   frame.contentDocument = null;
   assert.match(locatePlayer(null).error, /手动框选/);
 });
+
+test('selected component is remeasured on Start and during capture; losing it interrupts the session', t => {
+  let tick, leaving, stopped = false, box = null;
+  const messages = [];
+  const globals = {
+    document: { location: { hostname: 'example.test' }, removeEventListener() {} },
+    innerWidth: 800, innerHeight: 600, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    __liveAudioSyncElement: { bounds: () => box },
+    addEventListener(type, cb) { if (type === 'pagehide') leaving = cb; }, removeEventListener() {},
+    setInterval(cb) { tick = cb; return 1; }, clearInterval() { stopped = true; },
+    chrome: { runtime: { sendMessage: async msg => { messages.push(msg); } } },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => { if (original) Object.defineProperty(globalThis, name, original); else delete globalThis[name]; });
+  }
+  assert.match(locatePlayer('first', 'element').error, /选择/);
+  box = { left: 80, top: 60, width: 320, height: 180 };
+  assert.deepEqual(locatePlayer('second', 'element').rect, { x: 0.1, y: 0.1, width: 0.4, height: 0.3 });
+  box.left = 160;
+  tick(); tick();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].geometry.rect.x, 0.2);
+  box = null;
+  tick();
+  assert.match(messages[1].error, /选择/);
+  leaving();
+  assert.match(messages[2].error, /离开/);
+  assert.equal(stopped, true);
+  assert.equal(globalThis.__liveAudioSyncLocator, undefined);
+});

@@ -1,5 +1,6 @@
 import { CHANNEL, DEFAULT_DELAY, formatBadgeDelay, normalizeDelay, normalizeMode, idleState, errorText, withTimeout } from "./shared.js";
 import { videoOptions } from "./video-options.js";
+import { cancelElementPicker, pickElement } from "./element-picker.js";
 import { locatePlayer, releaseLocator } from "./player-locator.js";
 
 const OFFSCREEN_URL = chrome.runtime.getURL("offscreen.html");
@@ -292,6 +293,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const options = videoOptions(message.options);
         await chrome.storage.local.set({ videoOptions: options });
         return remember({ ...state, ...options });
+      }); break;
+      case "CANCEL_ELEMENT_PICKER":
+      case "ELEMENT_PICKER": operation = enqueue(async () => {
+        const state = await readState();
+        if (state.active) throw new Error("请先停止延迟，再选择组件。");
+        const tab = await chrome.tabs.get(message.tabId);
+        if (!tab.active || !/^(https?|file):/.test(tab.url || "")) throw new Error("请在目标网页上点击扩展图标，再选择组件。");
+        await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] },
+          func: message.type === "CANCEL_ELEMENT_PICKER" ? cancelElementPicker : pickElement });
+        return state;
       }); break;
       case "CROP_PICKER": operation = enqueue(() => openCropPicker(message.tabId)); break;
       case "MODE": operation = enqueue(async () => {

@@ -11,7 +11,7 @@ export function encoderConfig(preset, { width, height }) {
 }
 export function videoOptions(value = {}) {
   return { quality: Object.hasOwn(VIDEO_PRESETS, value.quality) ? value.quality : "720p30",
-    region: ["player", "manual", "tab"].includes(value.region) ? value.region : "player" };
+    region: ["player", "element", "manual", "tab"].includes(value.region) ? value.region : "player" };
 }
 export function queueBudget(bitrate) {
   // Allow bursty output at twice the requested bitrate. Encoded data waiting

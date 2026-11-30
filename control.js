@@ -2,6 +2,7 @@ import {
   CHANNEL, DEFAULT_DELAY, STANDARD_MAX_DELAY,
   delayRangeMax, delayRangeStep, effectiveDelayRange, idleState, normalizeDelay, normalizeDelayRange,
 } from "./shared.js";
+import { elementPickerStatus } from "./element-picker.js";
 import { videoOptions } from "./video-options.js";
 import { checkForUpdate } from "./release-update.js";
 
@@ -23,6 +24,8 @@ let savedRange = "default";
 let uiError = "";
 let selectedTab = null;
 let selectingTab = true;
+let pickerStatus = null;
+let pickerRequest = null;
 chrome.storage.local.get("delayRange").then(({ delayRange }) => {
   savedRange = normalizeDelayRange(delayRange);
   render();
@@ -81,8 +84,29 @@ function render(next = state) {
   $("quality").value = options.quality;
   $("region").value = options.region;
   $("quality").disabled = $("region").disabled = busy || state.active;
-  $("pick-region").hidden = options.region !== "manual";
-  $("pick-region").disabled = busy || state.active || selectingTab;
+  const elementMode = av && options.region === "element";
+  if (elementMode && !state.active && selectedTab?.id != null) {
+    if (!pickerRequest) {
+      const request = chrome.scripting.executeScript({ target: { tabId: selectedTab.id, frameIds: [0] }, func: elementPickerStatus })
+        .then(results => results[0]?.result).catch(() => null);
+      pickerRequest = request;
+      void request.then(status => {
+        if (pickerRequest === request) {
+          pickerStatus = status || { picking: false, selected: false };
+          render();
+        }
+      });
+    }
+  } else { pickerRequest = null; pickerStatus = null; }
+  $("pick-region").hidden = !elementMode && options.region !== "manual";
+  let pickLabel = "框选当前网页的视频区域";
+  if (elementMode) {
+    pickLabel = pickerStatus?.selected ? "重选组件" : "在网页中点选组件";
+    if (pickerStatus?.picking) pickLabel = "取消选择";
+    if (!pickerStatus || pickerStatus.picking) $("start").disabled = true;
+  }
+  $("pick-region").textContent = pickLabel;
+  $("pick-region").disabled = busy || state.active || selectingTab || (elementMode && !pickerStatus);
   $("video-format").hidden = !state.active && !(state.phase === "error" && state.captureWidth);
   $("video-format").textContent = `${state.sourceWidth ? `播放器源 ${state.sourceWidth}×${state.sourceHeight} · ` : ""}`
     + `${state.cropWidth ? `采集区域 ${state.cropWidth}×${state.cropHeight}` : `网页采集 ${state.captureWidth || "—"}×${state.captureHeight || "—"}`}`
@@ -131,14 +155,27 @@ async function command(type) {
   try {
     // Commit the last slider edit before starting/stopping.
     await flushDelay();
-    if (type === "START" || type === "CROP_PICKER") {
+    if (type === "START" || type.endsWith("_PICKER")) {
       await targetReady;
       if (!Number.isInteger(selectedTab?.id)) throw new Error("请在直播网页上点击扩展图标，再点击开始延迟。");
     }
+    if (type === "CANCEL_ELEMENT_PICKER") {
+      await cancelPendingPick();
+      return;
+    }
     render(await send(type, type === "START" ? { tabId: selectedTab.id, mode: state.mode || "audio" }
-      : type === "CROP_PICKER" ? { tabId: selectedTab.id } : {}));
+      : type.endsWith("_PICKER") ? { tabId: selectedTab.id } : {}));
+    if (type === "ELEMENT_PICKER") window.close();
   } catch (error) { uiError = error.message; }
   finally { busy = false; render(); }
+}
+
+async function cancelPendingPick() {
+  const status = await pickerRequest;
+  if (!status?.picking) return;
+  await send("CANCEL_ELEMENT_PICKER", { tabId: selectedTab.id });
+  pickerRequest = null;
+  pickerStatus = null;
 }
 
 function queueDelay(value, defer = false) {
@@ -173,12 +210,18 @@ async function flushDelay() {
 $("start").addEventListener("click", () => void command("START"));
 $("stop").addEventListener("click", () => void command("STOP"));
 $("open-viewer").addEventListener("click", () => void command("OPEN_VIEWER"));
-$("pick-region").addEventListener("click", () => void command("CROP_PICKER"));
+$("pick-region").addEventListener("click", () => {
+  if ($("region").value !== "element") return void command("CROP_PICKER");
+  void command(pickerStatus?.picking ? "CANCEL_ELEMENT_PICKER" : "ELEMENT_PICKER");
+});
 for (const id of ["quality", "region"]) $(id).addEventListener("change", async () => {
   if (busy || state.active) return;
   const options = { quality: $("quality").value, region: $("region").value };
   busy = true; uiError = ""; render();
-  try { render(await send("VIDEO_OPTIONS", { options })); }
+  try {
+    if (id === "region") await cancelPendingPick();
+    render(await send("VIDEO_OPTIONS", { options }));
+  }
   catch (error) { uiError = error.message; }
   finally { busy = false; render(); }
 });
@@ -187,7 +230,10 @@ for (const button of modeButtons) button.addEventListener("click", async () => {
   if (busy || state.active || mode === (state.mode || "audio")) return;
   busy = true;
   render();
-  try { render(await send("MODE", { mode })); } catch (error) { uiError = error.message; }
+  try {
+    await cancelPendingPick();
+    render(await send("MODE", { mode }));
+  } catch (error) { uiError = error.message; }
   finally { busy = false; render(); }
 });
 function setRange(next) {
