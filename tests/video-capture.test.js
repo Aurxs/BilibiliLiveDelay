@@ -105,3 +105,32 @@ test('live sites crop the fitted room video as its layout, alignment and source 
   roots.clear();
   assert.equal(locatePlayer(null).sourceWidth, 1280);
 });
+
+test('Tencent Sports maps the fitted video inside the match iframe into tab coordinates', t => {
+  const video = { videoWidth: 960, videoHeight: 540,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 300 }) };
+  const frame = {
+    contentDocument: { querySelectorAll: () => [video] },
+    offsetWidth: 504, offsetHeight: 404, clientWidth: 500, clientHeight: 400, clientLeft: 2, clientTop: 2,
+    getBoundingClientRect: () => ({ left: 40, top: 80, width: 756, height: 606 }),
+  };
+  const globals = { innerWidth: 1200, innerHeight: 900, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    document: { location: { hostname: 'sports.qq.com' }, querySelector: selector => {
+      assert.equal(selector, '#live-box #liveIframe');
+      return frame;
+    } },
+    getComputedStyle: () => ({ visibility: 'visible', width: '400px', height: '300px',
+      objectFit: 'contain', objectPosition: '50% 50%' }) };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => { if (original) Object.defineProperty(globalThis, name, original); else delete globalThis[name]; });
+  }
+  const region = locatePlayer(null);
+  assert.equal(region.sourceWidth, 960);
+  assert.deepEqual(region.rect, { x: 58 / 1200, y: 169.25 / 900, width: 600 / 1200, height: 337.5 / 900 });
+  frame.clientWidth = 350;
+  assert.match(locatePlayer(null).error, /未完整显示/);
+  frame.contentDocument = null;
+  assert.match(locatePlayer(null).error, /手动框选/);
+});

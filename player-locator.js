@@ -3,7 +3,37 @@
 export function locatePlayer(sessionId, scope = "player", manual = null) {
   globalThis.__liveAudioSyncLocator?.close();
   const viewport = () => ({ width: innerWidth, height: innerHeight, scrollX, scrollY, devicePixelRatio });
-  let observedVideo, resize;
+  const host = document.location.hostname;
+  const onSite = domain => host === domain || host.endsWith("." + domain);
+  const tencent = onSite("sports.qq.com");
+  const tencentFrame = () => document.querySelector("#live-box #liveIframe");
+  let observedVideo, resize, observedFrame, frameDocument, frameMutations;
+
+  function watchFrame(frame) {
+    if (frame !== observedFrame) {
+      if (observedFrame) {
+        observedFrame.removeEventListener("load", schedule);
+        resize?.unobserve(observedFrame);
+      }
+      observedFrame = frame;
+      if (frame) {
+        frame.addEventListener("load", schedule);
+        resize.observe(frame);
+      }
+    }
+    const doc = frame?.contentDocument;
+    if (doc === frameDocument) return;
+    frameMutations?.disconnect();
+    frameDocument?.removeEventListener("resize", schedule, true);
+    frameDocument?.removeEventListener("scroll", schedule, true);
+    frameDocument = doc;
+    if (doc) {
+      frameMutations ??= new MutationObserver(schedule);
+      frameMutations.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+      doc.addEventListener("resize", schedule, true);
+      doc.addEventListener("scroll", schedule, true);
+    }
+  }
 
   // object-position percentages refer to the space left AFTER fitting the video.
   function positionOffset(value, space) {
@@ -60,12 +90,13 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
       }
       return { viewport: vp, rect: manual.rect, label: "手动区域" };
     }
-    const host = document.location.hostname;
-    const onSite = domain => host === domain || host.endsWith("." + domain);
     let liveSelector;
     if (onSite("yangshipin.cn")) liveSelector = ".live-main-l-player";
     if (onSite("qie.tv")) liveSelector = "#live-room-player";
-    const root = document.querySelector(liveSelector || "#live-player") || document;
+    const frame = tencent ? tencentFrame() : null;
+    if (resize && tencent) watchFrame(frame);
+    if (frame && !frame.contentDocument) throw new Error("无法读取腾讯体育播放器，请选择「手动框选」。");
+    const root = frame?.contentDocument || document.querySelector(tencent ? "#live-box" : liveSelector || "#live-player") || document;
     const videos = [...root.querySelectorAll("video")].map(video => ({ video, box: video.getBoundingClientRect() }))
       .filter(({ video, box }) => box.width >= 120 && box.height >= 80 && getComputedStyle(video).visibility !== "hidden")
       .sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height);
@@ -77,7 +108,19 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
       observedVideo = video;
       resize?.observe(video);
     }
-    const { left, top, width, height } = liveSelector ? pictureBox(video, selected.box) : selected.box;
+    let { left, top, width, height } = liveSelector || tencent ? pictureBox(video, selected.box) : selected.box;
+    if (frame) {
+      const bounds = frame.getBoundingClientRect();
+      const scaleX = bounds.width / frame.offsetWidth, scaleY = bounds.height / frame.offsetHeight;
+      if (!(scaleX > 0 && scaleY > 0) || left < -2 || top < -2 ||
+        left + width > frame.clientWidth + 2 || top + height > frame.clientHeight + 2) {
+        throw new Error("视频未完整显示在腾讯体育播放器内，请手动框选可见区域。");
+      }
+      left = bounds.left + (frame.clientLeft + left) * scaleX;
+      top = bounds.top + (frame.clientTop + top) * scaleY;
+      width *= scaleX;
+      height *= scaleY;
+    }
     if (left < -2 || top < -2 || left + width > vp.width + 2 || top + height > vp.height + 2) {
       throw new Error("播放器未完整显示在网页内。请滚动到完整画面后重新启动，或手动框选可见区域。");
     }
@@ -107,13 +150,14 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
   resize = new ResizeObserver(schedule);
   resize.observe(document.documentElement);
   if (observedVideo) resize.observe(observedVideo);
+  if (scope === "player" && tencent) watchFrame(tencentFrame());
   const mutations = new MutationObserver(schedule);
   mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
   addEventListener("scroll", schedule, true);
   addEventListener("resize", schedule);
   document.addEventListener("resize", schedule, true); // Intrinsic video dimensions changed.
   function close() {
-    closed = true; clearTimeout(timer); resize.disconnect(); mutations.disconnect();
+    closed = true; clearTimeout(timer); watchFrame(null); resize.disconnect(); mutations.disconnect();
     removeEventListener("scroll", schedule, true); removeEventListener("resize", schedule);
     document.removeEventListener("resize", schedule, true);
     removeEventListener("pagehide", close);
