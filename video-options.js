@@ -35,10 +35,11 @@ export function cropPixels(frame, geometry) {
   const visible = frame.visibleRect || { x: 0, y: 0, width: frame.codedWidth, height: frame.codedHeight };
   const r = geometry.rect;
   const even = value => Math.floor(value / 2) * 2;
-  const x = Math.max(visible.x, even(visible.x + r.x * visible.width));
-  const y = Math.max(visible.y, even(visible.y + r.y * visible.height));
-  const width = Math.max(2, even(Math.min(r.width * visible.width, visible.x + visible.width - x)));
-  const height = Math.max(2, even(Math.min(r.height * visible.height, visible.y + visible.height - y)));
+  // Align both edges inward so a fractional player boundary cannot pull in page pixels.
+  const x = Math.min(even(visible.x + visible.width - 2), 2 * Math.ceil((visible.x + r.x * visible.width) / 2));
+  const y = Math.min(even(visible.y + visible.height - 2), 2 * Math.ceil((visible.y + r.y * visible.height) / 2));
+  const width = Math.max(2, even(visible.x + Math.min(1, r.x + r.width) * visible.width) - x);
+  const height = Math.max(2, even(visible.y + Math.min(1, r.y + r.height) * visible.height) - y);
   return { x, y, width, height };
 }
 export function outputSize(rect, preset, sourceAspect) {
