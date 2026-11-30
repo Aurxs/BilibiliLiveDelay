@@ -32,7 +32,7 @@
 
 它通过 Chrome 标签页捕获 API 获取浏览器输出，在本机完成缓冲与延迟播放。
 
-当前版本为 **[1.6.0](https://github.com/Aurxs/BilibiliLiveDelay/releases/tag/v1.6.0)**。
+当前 GitHub 发布版本为 **[1.6.0](https://github.com/Aurxs/BilibiliLiveDelay/releases/tag/v1.6.0)**。
 
 <a id="features"></a>
 
@@ -42,7 +42,7 @@
 | --- | --- |
 | 🎧 纯音频延迟 | 保持 Chrome 原视频播放，只延后声音，与另一浏览器画面对齐 |
 | 🎬 音画一起延迟 | 在扩展播放页观看延后的声音与画面，支持全屏 |
-| ✂️ 播放器区域裁剪 | 自动定位可见播放器，排除网页导航和聊天区；也可点选网页组件或手动框选 |
+| ✂️ 播放器区域裁剪 | 自动识别播放器，也可点选网页组件或手动框选区域 |
 | ⏱️ 最长 150 秒延迟 | 默认量程为 0～60 秒，切换「长延迟」可调至 150 秒，也可点击秒数直接输入 |
 | 🔊 调节时保持正常音调 | 增加延迟暂停输出并倒计时恢复；减少延迟跳过已有缓冲 |
 | 🖥️ 四档目标画质 | 720p/30、720p/60、1080p/30、1080p/60 |
@@ -55,7 +55,7 @@
 
 ## 快速安装
 
-**桌面浏览器兼容性**：已在 macOS 的 Chrome 和 Edge 上运行纯音频与音画模式。其他桌面 Chromium 浏览器如果支持本项目所用的 Manifest V3 扩展接口，理论上也可使用。纯音频依赖标签页采集和后台文档，本分支的音画模式需要 WebCodecs H.264 编码、AAC 编解码和 MediaSource 分片 MP4 播放能力。实测版本和已知现象见[验证记录](TESTING.md)。
+**桌面浏览器兼容性**：已在 macOS 的 Chrome 和 Edge 上运行纯音频与音画模式。其他桌面 Chromium 浏览器如果支持本项目所用的 Manifest V3 扩展接口，理论上也可使用。纯音频依赖标签页采集和后台文档，音画模式需要 WebCodecs H.264 编码、AAC 编解码和 MediaSource 分片 MP4 播放能力。实测版本和已知现象见[验证记录](TESTING.md)。
 
 想确认自己的浏览器能否使用？打开[浏览器兼容性自测](https://aurxs.github.io/BilibiliLiveDelay/)。打开即可看到当前浏览器的音视频检测结果，以及按版本估算的 Manifest V3、`tabCapture` 和 `offscreen` 支持情况。推荐使用最新版桌面 [Google Chrome](https://www.google.cn/chrome/)。
 
@@ -116,7 +116,7 @@ Chrome：B 站中文解说 → 缓冲 30 秒 ────→ 你听到的解说
 
 | 范围 | 适用场景 |
 | --- | --- |
-| **自动识别播放器** · 默认 | 在 B 站、央视频和企鹅体育直播页优先定位主视频，其他网页选择最大可见视频 |
+| **自动识别播放器** · 默认 | 在 B 站、央视频、企鹅体育直播页和腾讯体育比赛直播页优先定位主视频，其他网页选择最大可见视频 |
 | **点选网页组件** | 在网页上悬停预览边界，点击选中播放器、比分板或其他可见组件 |
 | **手动框选** | 自动定位失败，或播放器位于跨域 iframe 内 |
 | **整个标签页** | 希望保留网页整体画面 |
@@ -126,8 +126,6 @@ Chrome：B 站中文解说 → 缓冲 30 秒 ────→ 你听到的解说
 自动模式要求播放器完整显示在网页视口内。手动模式先点击「框选当前网页的视频区域」，在本地截图预览中拖出矩形并保存，再回到源网页开始；滚动源网页或改变窗口尺寸后需要重新框选。
 
 央视频和企鹅体育按直播视频的原始比例、网页缩放方式和对齐位置计算画面边界。调整窗口大小或切换网页全屏时，选区随画面更新，播放器在画面四周留出的空白会被裁掉。区域模式捕获浏览器实际显示的画面，叠在画面上的弹幕和控件也会保留。
-
-腾讯体育的比赛直播页也支持自动定位。在「音画一起」模式下选择「自动识别播放器」，即可裁剪主画面，排除右侧聊天区。
 
 ### 延迟调节会发生什么？
 
@@ -272,7 +270,7 @@ npm run package -- --key /path/to/private-key.pem
 
 默认使用 macOS 的标准 Chrome 路径，Linux 使用 `google-chrome`；其他安装位置可通过 `CHROME_PATH` 指定可执行文件。产物在 `dist/`，仅包含根目录的扩展 JS、HTML、CSS、清单及许可证，不包含测试、文档或开发配置。需要新增子目录资源时，应同步更新打包脚本。
 
-发布下一版本时，先同步两个版本文件、提交并推送，再创建与版本一致的标签，例如 `git tag v1.3.2` 后 `git push origin v1.3.2`。可在 `docs/releases/v版本号.md` 提供该版本发布说明；未提供时由 GitHub 自动生成。
+发布下一版本时，先同步两个版本文件、提交并推送，再推送与版本号一致的 `vX.Y.Z` 标签。可在 `docs/releases/v版本号.md` 提供该版本发布说明；未提供时由 GitHub 自动生成。
 
 ```text
 BilibiliLiveDelay/
@@ -281,7 +279,7 @@ BilibiliLiveDelay/
 ├── offscreen.html / offscreen.js  # 独立采集入口
 ├── audio-engine.js / audio-graph.js
 ├── av-engine.js / av-playback.js
-├── player-locator.js / video-options.js
+├── player-locator.js / element-picker.js / video-options.js
 ├── av-encoder.js / aac-priming.js / fragmented-mp4.js
 ├── control.html / control.js / control.css
 ├── viewer.html / viewer.js / viewer.css
