@@ -1,5 +1,5 @@
 import { DelayGraph } from "./audio-graph.js";
-import { idleState, normalizeDelay, errorText, withTimeout } from "./shared.js";
+import { idleState, normalizeDelay, captureError, errorText, withTimeout } from "./shared.js";
 
 const stopTracks = stream => stream.getTracks().forEach(track => track.stop());
 
@@ -46,28 +46,30 @@ export class AudioEngine {
       const stream = await withTimeout(this.mediaDevices.getUserMedia({
         audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
         video: false,
-      }), 12000, stopTracks);
+      }), 12000, stopTracks, "[AUD-006] 等待浏览器提供音频采集流超时。").catch(error => {
+        throw new Error(captureError(error, "[AUD-010] 浏览器无法提供标签页采集流。"), { cause: error });
+      });
       if (this.generation !== token) { stopTracks(stream); return this.snapshot(); }
       session.stream = stream;
       const tracks = stream.getAudioTracks();
       if (!tracks.length || tracks.some(track => track.readyState === "ended")) {
-        throw new Error("采集流没有可用音轨，请回到网页重新启动。");
+        throw new Error("[AUD-001] 采集流没有可用音轨，请回到网页重新启动。");
       }
       for (const track of tracks) {
-        this.listen(session, track, "ended", () => void this.fail(session, "interrupted", "标签页音频采集已结束，已恢复网页原声。请回到网页重新启动。"));
+        this.listen(session, track, "ended", () => void this.fail(session, "interrupted", "[AUD-002] 标签页音频采集已结束，已恢复网页原声。请回到网页重新启动。"));
         this.listen(session, track, "mute", () => this.updateHealth(session));
         this.listen(session, track, "unmute", () => this.updateHealth(session));
       }
       const context = this.createContext();
       session.context = context;
       // resume before wiring live input; no direct passthrough while starting.
-      await withTimeout(context.resume(), 4000);
+      await withTimeout(context.resume(), 4000, undefined, "[AUD-007] 等待音频输出启动超时。");
       if (this.generation !== token) return this.snapshot();
-      if (context.state !== "running") throw new Error("音频输出未能启动，已释放采集。请回到网页重新启动。");
+      if (context.state !== "running") throw new Error("[AUD-003] 音频输出未能启动，已释放采集。请回到网页重新启动。");
       session.graph = new DelayGraph(context, context.createMediaStreamSource(stream), this.state.delay);
       this.listen(session, context, "statechange", () => {
         if (context.state === "closed") {
-          void this.fail(session, "error", "音频输出意外关闭，已释放采集。请重新启动。");
+          void this.fail(session, "error", "[AUD-004] 音频输出意外关闭，已释放采集。请重新启动。");
         } else {
           this.updateHealth(session);
           if (context.state !== "running") void this.recover(session);
@@ -80,7 +82,7 @@ export class AudioEngine {
       }, 2000);
       return this.snapshot();
     } catch (error) {
-      await this.fail(session, "error", errorText(error));
+      await this.fail(session, "error", errorText(error, "[AUD-008] 采集或音频输出启动失败，请回到直播页重试。"));
       return this.snapshot();
     }
   }
@@ -106,9 +108,10 @@ export class AudioEngine {
     session.recovering = true;
     this.updateHealth(session);
     // Bounded AudioContext recovery for each interruption. Never recapture automatically.
+    let lastError;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.session !== session) return;
-      try { await withTimeout(session.context.resume(), 2000); } catch { /* bounded retry */ }
+      try { await withTimeout(session.context.resume(), 2000, undefined, "[AUD-009] 音频输出恢复超时。"); } catch (error) { lastError = error; }
       if (this.session !== session) return;
       if (session.context.state === "running") {
         session.recovering = false;
@@ -116,7 +119,7 @@ export class AudioEngine {
         return;
       }
     }
-    await this.fail(session, "error", "音频输出暂停后无法恢复，已释放采集并恢复网页原声。请重新启动。");
+    await this.fail(session, "error", errorText(lastError, "[AUD-005] 音频输出暂停后无法恢复，已释放采集并恢复网页原声。请重新启动。"));
   }
 
   setDelay(delay) {

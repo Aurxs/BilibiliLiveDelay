@@ -1,6 +1,7 @@
+import { renderError } from "./error-display.js";
 import {
   AV_CHANNEL, CHANNEL, STANDARD_MAX_DELAY,
-  delayRangeMax, delayRangeStep, effectiveDelayRange, normalizeDelayRange,
+  delayRangeMax, delayRangeStep, effectiveDelayRange, errorText, normalizeDelayRange,
 } from "./shared.js";
 import { AVPlayback } from "./av-playback.js";
 import { VIDEO_PRESETS, videoMime } from "./video-options.js";
@@ -36,7 +37,7 @@ const playback = new AVPlayback($("video"), {
     if (now - lastReport > 500) { lastReport = now; channel.postMessage({ type: "STATUS", ...state,
       outputFps: fps, outputWidth: width, outputHeight: height }); }
   },
-  onError: error => { $("quick-controls").hidden = true; $("overlay").hidden = false; $("status").textContent = error; channel.postMessage({ type: "ERROR", error }); },
+  onError: error => { $("quick-controls").hidden = true; $("overlay").hidden = false; renderError($("status"), error); channel.postMessage({ type: "ERROR", error }); },
 });
 
 const stepButtons = document.querySelectorAll("button[data-step]");
@@ -85,11 +86,10 @@ async function send(type, options) {
   $("control-error").hidden = true;
   try {
     const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, target: "worker", type, sessionId, ...options });
-    if (!reply?.ok) throw new Error(reply?.error || "设置未保存，请重试。");
+    if (!reply?.ok) throw new Error(reply?.error || "[VIEW-001] 设置未保存，请重试。");
     return true;
   } catch (error) {
-    $("control-error").textContent = error.message;
-    $("control-error").hidden = false;
+    renderError($("control-error"), errorText(error, "[VIEW-003] 播放页设置未保存。"));
     if (!previewing) showDelay(playback.delay);
     return false;
   }
@@ -144,7 +144,7 @@ $("delay-slider").addEventListener("pointercancel", () => {
 });
 for (const [key, preset] of Object.entries(VIDEO_PRESETS)) {
   const option = new Option(preset.label, key);
-  option.disabled = !MediaSource.isTypeSupported(videoMime(preset));
+  option.disabled = !globalThis.MediaSource?.isTypeSupported(videoMime(preset));
   $("quality").add(option);
 }
 $("quality").addEventListener("change", async event => {
@@ -162,14 +162,14 @@ channel.onmessage = async ({ data }) => {
     format = data;
     playback.maxQueuedBytes = Math.max(16 * 1024 * 1024, Math.min(32 * 1024 * 1024, data.maxQueuedBytes || 0));
     clearInterval(hello);
-    showQuality(data.quality);
-    showDelay(data.delay);
     try {
+      showQuality(data.quality);
+      showDelay(data.delay);
       await playback.configure(data.mime, data.delay);
       if (playback.closed) return;
       $("quick-controls").hidden = false;
       channel.postMessage({ type: "READY" });
-    } catch (error) { playback.fail(error.message); }
+    } catch (error) { playback.fail(errorText(error, "[VIEW-004] 延迟播放页初始化失败。")); }
   }
   if (data.type === "CHUNK") {
     playback.append(data.bytes, data.sequence, data.mime);
@@ -200,7 +200,7 @@ channel.postMessage({ type: "HELLO" });
 $("play").addEventListener("click", () => { void playback.play(true); });
 $("fullscreen").addEventListener("click", async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else await $("stage").requestFullscreen(); }
-  catch (error) { $("overlay").hidden = false; $("status").textContent = `无法进入全屏：${error.message}`; }
+  catch (error) { $("overlay").hidden = false; renderError($("status"), errorText(error, "[VIEW-002] 无法进入全屏。")); }
 });
 window.addEventListener("pagehide", () => {
   clearInterval(hello);

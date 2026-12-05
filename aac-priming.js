@@ -34,9 +34,9 @@ export async function measureAacPriming(config, signal) {
         numberOfChannels: config.numberOfChannels, sampleRate: config.sampleRate, timestamp: Math.round(i * packetFrames * 1e6 / config.sampleRate) });
       try { encoder.encode(frame); } finally { frame.close(); }
     }
-    await withTimeout(Promise.race([failure, encoder.flush().then(() => decoder.flush())]), 4000);
+    await withTimeout(Promise.race([failure, encoder.flush().then(() => decoder.flush())]), 4000, undefined, "[AAC-002] 等待 AAC 编解码校准超时。");
     const lead = peakFrame - impulseFrame;
-    if (peak < 0.05 || lead < 0 || lead > 8192) throw new Error("无法测量 AAC 启动延迟，请重新启动。");
+    if (peak < 0.05 || lead < 0 || lead > 8192) throw new Error("[AAC-001] 无法测量 AAC 启动延迟，请重新启动。");
     return lead;
   } finally {
     signal.removeEventListener("abort", cancel);

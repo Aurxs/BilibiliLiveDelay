@@ -24,7 +24,7 @@ export const VIDEO_RATE = 1000000;
 
 function descriptor(tag, ...parts) {
   const data = join(parts);
-  if (data.length >= 128) throw new Error("AAC 配置长度超出支持范围。");
+  if (data.length >= 128) throw new Error("[MP4-001] AAC 配置长度超出支持范围。");
   return join([Uint8Array.of(tag, data.length), data]);
 }
 function track(id, width, height, description, rate, channels) {

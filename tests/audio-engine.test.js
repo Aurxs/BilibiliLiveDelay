@@ -4,7 +4,7 @@ import { AudioEngine } from "../audio-engine.js";
 import { DelayGraph } from "../audio-graph.js";
 import {
   MAX_DELAY, STANDARD_MAX_DELAY, delayRangeMax, delayRangeStep,
-  effectiveDelayRange, formatBadgeDelay, normalizeDelay, withTimeout,
+  effectiveDelayRange, errorText, formatBadgeDelay, normalizeDelay, withTimeout,
 } from "../shared.js";
 
 class Param {
@@ -154,6 +154,8 @@ test("getUserMedia rejection becomes readable terminal error", async () => {
   assert.equal(state.phase, "error");
   assert.equal(state.active, false);
   assert.match(state.error, /回到/);
+  assert.match(state.error, /^\[AUD-010\].*\nNotAllowedError: Denied$/);
+  assert.equal(errorText(new Error(state.error), "外层错误"), state.error);
 });
 
 test("context interruption resumes, failure makes exactly three attempts and releases", async () => {
@@ -171,6 +173,7 @@ test("context interruption resumes, failure makes exactly three attempts and rel
   await tick();
   assert.equal(attempts, 3);
   assert.equal(f.engine.snapshot().phase, "error");
+  assert.match(f.engine.snapshot().error, /\[AUD-005\].*\nError: Device unavailable/);
   assert.equal(f.track.stops, 1);
 });
 

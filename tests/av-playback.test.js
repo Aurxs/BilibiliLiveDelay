@@ -42,6 +42,46 @@ test('MSE startup registers sourceopen before explicitly loading the extension v
   }
 });
 
+test('sourceopen timeout reports visibility changes and ignores a late event', async t => {
+  const page = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+  const { player, video } = fixture();
+  video.ownerDocument = page;
+  video.networkState = 2;
+  let timeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => {
+    assert.equal(ms, 6000);
+    timeout = callback;
+    return 1;
+  });
+  const original = globalThis.MediaSource;
+  globalThis.MediaSource = class extends EventTarget {
+    static isTypeSupported() { return true; }
+    readyState = 'closed';
+  };
+  t.after(() => { globalThis.MediaSource = original; });
+  t.mock.method(URL, 'createObjectURL', () => 'blob:test');
+  const opening = player.configure('video/mp4', 30);
+  for (const state of ['visible', 'hidden']) {
+    page.visibilityState = state;
+    page.dispatchEvent(new Event('visibilitychange'));
+  }
+  timeout();
+  await assert.rejects(opening, /\[PLAY-003\].*\n.*sourceopen.*\n.*hidden → hidden，期间可见过：是\n.*closed/);
+  player.mediaSource.dispatchEvent(new Event('sourceopen'));
+  assert.equal(player.timer, undefined);
+});
+
+test('autoplay denial and a cancelled play request do not become terminal errors', async () => {
+  const { player, video, error } = fixture();
+  for (const name of ['NotAllowedError', 'AbortError']) {
+    video.play = async () => { throw new DOMException('test', name); };
+    await player.play(true);
+    assert.equal(player.closed, false);
+    assert.ok(!error());
+  }
+  player.close();
+});
+
 test('A/V increase holds both tracks; further changes recalculate remaining wait', async () => {
   const f = fixture();
   f.player.setDelay(35);

@@ -1,4 +1,4 @@
-import { MAX_DELAY, normalizeDelay } from "./shared.js";
+import { MAX_DELAY, errorText, normalizeDelay } from "./shared.js";
 
 export const SAFETY_BUFFER = 0.75;
 export const RETAIN_SECONDS = MAX_DELAY + 15;
@@ -21,39 +21,58 @@ export class AVPlayback {
     this.closed = false;
     this.removedThrough = 0;
     this.wantPlay = false;
-    this.errorHandler = () => this.fail(`延迟视频解码失败（${video.error?.code || "未知"}），请重新启动。`);
+    this.errorHandler = () => this.fail(errorText(video.error?.message,
+      `[PLAY-001] 延迟视频解码失败（MediaError ${video.error?.code || "未知"}）。`));
     video.addEventListener("error", this.errorHandler);
   }
   async configure(mime, delay) {
-    if (!MediaSource.isTypeSupported(mime)) throw new Error("此 Chrome 不支持延迟播放所需的媒体格式，请使用纯音频模式。");
+    if (!globalThis.MediaSource?.isTypeSupported(mime)) throw new Error(`[PLAY-002] 此浏览器不支持延迟播放格式，可使用纯音频模式。\n格式 ${mime}`);
     this.delay = normalizeDelay(delay);
     this.mediaSource = new MediaSource();
     this.url = URL.createObjectURL(this.mediaSource);
+    const page = this.video.ownerDocument;
+    const initialVisibility = page?.visibilityState ?? "unknown";
+    let wasVisible = initialVisibility === "visible";
+    const listeners = new AbortController();
+    page?.addEventListener("visibilitychange", () => { wasVisible ||= page.visibilityState === "visible"; }, { signal: listeners.signal });
+    let timer;
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("延迟播放页初始化超时。")), 6000);
+      timer = setTimeout(() => {
+        const details = [
+          "等待事件 sourceopen（上限 6 秒）",
+          `页面可见性 ${initialVisibility} → ${page?.visibilityState ?? "unknown"}，期间可见过：${wasVisible ? "是" : "否"}`,
+          `MediaSource ${this.mediaSource.readyState}，video.readyState ${this.video.readyState}，networkState ${this.video.networkState}`,
+          `格式 ${mime}`,
+        ];
+        reject(new Error("[PLAY-003] 延迟播放页初始化超时。\n" + details.join("\n")));
+      }, 6000);
       this.mediaSource.addEventListener("sourceopen", () => {
-        clearTimeout(timer);
+        if (this.closed) { resolve(); return; }
         try {
           this.buffer = this.mediaSource.addSourceBuffer(mime);
           this.mime = mime;
           this.buffer.addEventListener("updateend", () => { this.pump(); this.tick(); });
-          this.buffer.addEventListener("error", () => this.fail("媒体缓冲解析失败，请重新启动。"));
+          this.buffer.addEventListener("error", () => this.fail("[PLAY-004] 媒体缓冲解析失败，请重新启动。"));
           this.timer = setInterval(() => this.tick(), 250);
           resolve();
-        } catch (error) { reject(error); }
-      }, { once: true });
+        } catch (error) { reject(new Error(errorText(error, "[PLAY-010] 无法创建音画播放缓冲。"))); }
+      }, { once: true, signal: listeners.signal });
       // Register sourceopen before resource selection and explicitly start the
       // extension player's load. The source site's media is never touched.
       this.video.src = this.url;
       this.video.load();
-    });
+    }).finally(() => { clearTimeout(timer); listeners.abort(); });
   }
   append(bytes, sequence, mime) {
     if (this.closed) return;
-    if (sequence !== this.sequence++) { this.fail("音画数据不连续，已停止播放，请重新启动。"); return; }
+    if (sequence !== this.sequence) {
+      this.fail(`[PLAY-005] 音画数据不连续，请重新启动。\n预期分片 ${this.sequence}，收到 ${sequence}`);
+      return;
+    }
+    this.sequence++;
     this.queue.push({ bytes, mime });
     this.queuedBytes += bytes.byteLength;
-    if (this.queuedBytes > this.maxQueuedBytes) { this.fail("播放缓冲积压过多，请重新启动或选择较低画质。"); return; }
+    if (this.queuedBytes > this.maxQueuedBytes) { this.fail(`[PLAY-006] 播放缓冲积压过多，请重新启动或选择较低画质。\n待处理 ${this.queuedBytes} 字节，上限 ${this.maxQueuedBytes} 字节`); return; }
     this.pump();
   }
   range() {
@@ -98,9 +117,9 @@ export class AVPlayback {
         }
       }
     } catch (error) {
-      this.fail(error.name === "QuotaExceededError"
-        ? "浏览器音画缓存已达到内存上限，已安全停止。请选择较低画质或较短延迟后重新启动。"
-        : `媒体缓冲无法继续：${error.message}。请重新启动。`);
+      this.fail(errorText(error, error.name === "QuotaExceededError"
+        ? "[PLAY-007] 浏览器音画缓存已达到内存上限，已安全停止。请选择较低画质或较短延迟后重新启动。"
+        : "[PLAY-008] 媒体缓冲无法继续，请重新启动。"));
     }
   }
   setDelay(value) {
@@ -127,7 +146,7 @@ export class AVPlayback {
     try { await this.video.play(); this.blocked = false; }
     catch (error) {
       if (error.name === "NotAllowedError") this.blocked = true;
-      else if (error.name !== "AbortError") this.fail(`无法播放延迟音画：${error.message}`);
+      else if (error.name !== "AbortError") this.fail(errorText(error, "[PLAY-009] 无法播放延迟音画。"));
     } finally { this.wantPlay = false; }
   }
   tick() {

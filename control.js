@@ -1,6 +1,7 @@
+import { renderError } from "./error-display.js";
 import {
   CHANNEL, DEFAULT_DELAY, STANDARD_MAX_DELAY,
-  delayRangeMax, delayRangeStep, effectiveDelayRange, idleState, normalizeDelay, normalizeDelayRange,
+  delayRangeMax, delayRangeStep, effectiveDelayRange, errorText, idleState, normalizeDelay, normalizeDelayRange,
 } from "./shared.js";
 import { elementPickerStatus } from "./element-picker.js";
 import { videoOptions } from "./video-options.js";
@@ -22,6 +23,10 @@ let delaySending = false;
 let currentDelay = DEFAULT_DELAY;
 let savedRange = "default";
 let uiError = "";
+let displayedError = "";
+let refreshError = "";
+let refreshFailures = 0;
+let refreshing = false;
 let selectedTab = null;
 let selectingTab = true;
 let pickerStatus = null;
@@ -38,14 +43,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 const targetReady = chrome.tabs.query({ active: true, currentWindow: true }).then(tabs => {
   selectedTab = tabs[0] || null;
-}).catch(error => { uiError = error.message; }).finally(() => {
+}).catch(error => { uiError = errorText(error, "[UI-003] 无法读取当前标签页。"); }).finally(() => {
   selectingTab = false;
   render();
 });
 
 async function send(type, data = {}) {
   const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, target: "worker", type, ...data });
-  if (!reply?.ok) throw new Error(reply?.error || "后台没有响应，请回到网页点击扩展图标重试。");
+  if (!reply?.ok) throw new Error(reply?.error || "[UI-001] 后台没有响应，请回到网页点击扩展图标重试。");
   return reply.state;
 }
 
@@ -117,8 +122,11 @@ function render(next = state) {
   $("long-delay-hint").hidden = !(av && (range === "extended" || currentDelay > STANDARD_MAX_DELAY) && options.quality.startsWith("1080p"));
   for (const button of rangeButtons) button.disabled = busy;
   updateStepButtons(delayRangeMax(range));
-  $("error").textContent = uiError || state.error || "";
-  $("error").hidden = !$("error").textContent;
+  const message = uiError || state.error || refreshError;
+  if (message !== displayedError) {
+    displayedError = message;
+    renderError($("error"), message);
+  }
 }
 
 function applyRangeUI(value) {
@@ -157,7 +165,7 @@ async function command(type) {
     await flushDelay();
     if (type === "START" || type.endsWith("_PICKER")) {
       await targetReady;
-      if (!Number.isInteger(selectedTab?.id)) throw new Error("请在直播网页上点击扩展图标，再点击开始延迟。");
+      if (!Number.isInteger(selectedTab?.id)) throw new Error("[UI-002] 请在直播网页上点击扩展图标，再点击开始延迟。");
     }
     if (type === "CANCEL_ELEMENT_PICKER") {
       await cancelPendingPick();
@@ -166,7 +174,7 @@ async function command(type) {
     render(await send(type, type === "START" ? { tabId: selectedTab.id, mode: state.mode || "audio" }
       : type.endsWith("_PICKER") ? { tabId: selectedTab.id } : {}));
     if (type === "ELEMENT_PICKER") window.close();
-  } catch (error) { uiError = error.message; }
+  } catch (error) { uiError = errorText(error, "[UI-004] 无法执行面板操作。"); }
   finally { busy = false; render(); }
 }
 
@@ -199,7 +207,7 @@ async function flushDelay() {
   pendingDelay = null;
   delaySending = (async () => {
     try { uiError = ""; render(await send("DELAY", { delay })); }
-    catch (error) { uiError = error.message; }
+    catch (error) { uiError = errorText(error, "[UI-005] 延迟设置未保存。"); }
   })();
   await delaySending;
   delaySending = false;
@@ -222,7 +230,7 @@ for (const id of ["quality", "region"]) $(id).addEventListener("change", async (
     if (id === "region") await cancelPendingPick();
     render(await send("VIDEO_OPTIONS", { options }));
   }
-  catch (error) { uiError = error.message; }
+  catch (error) { uiError = errorText(error, "[UI-006] 采集设置未保存。"); }
   finally { busy = false; render(); }
 });
 for (const button of modeButtons) button.addEventListener("click", async () => {
@@ -233,7 +241,7 @@ for (const button of modeButtons) button.addEventListener("click", async () => {
   try {
     await cancelPendingPick();
     render(await send("MODE", { mode }));
-  } catch (error) { uiError = error.message; }
+  } catch (error) { uiError = errorText(error, "[UI-007] 模式切换失败。"); }
   finally { busy = false; render(); }
 });
 function setRange(next) {
@@ -303,11 +311,21 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 });
 
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   const version = editVersion;
   try {
     const next = await send("STATE");
+    refreshFailures = 0;
+    refreshError = "";
     if (!busy && version === editVersion && !delaySending && pendingDelay === null) render(next);
-  } catch (error) { uiError = error.message; render(); }
+  } catch (error) {
+    // A worker can wake up or a session can close between polls.
+    if (++refreshFailures >= 3) {
+      refreshError = errorText(error, "[UI-008] 无法读取扩展状态。");
+      render();
+    }
+  } finally { refreshing = false; }
 }
 
 // Poll only while this UI is open. Audio playback never depends on this timer.

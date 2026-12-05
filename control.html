@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Live Audio Sync</title>
-  <link rel="stylesheet" href="control.css">
+  <link rel="stylesheet" href="control.css"><link rel="stylesheet" href="error-display.css">
 </head>
 <body class="toolbar-popup">
   <main>
@@ -63,10 +63,9 @@
       </div>
       <p id="long-delay-hint" class="footnote hint" hidden>超过 60 秒建议使用 720p，避免超出浏览器缓存上限。</p>
     </section>
-    <p id="error" class="error" role="alert" hidden></p>
+    <div id="error" class="error" role="alert" hidden></div>
     <div class="actions"><button id="start" class="primary">开始延迟</button><button id="stop" class="secondary" disabled>停止延迟</button></div>
     <button id="open-viewer" class="text-button viewer-link" hidden>显示延迟播放页</button>
-    <footer>关闭面板后继续运行，点击图标再次调整。<br>目标数值与缓冲位置差均不代表实测延迟。</footer>
   </main>
   <script type="module" src="control.js"></script>
 </body>

@@ -44,11 +44,11 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     if (/^-?[\d.]+px$/.test(value)) return parseFloat(value);
     const calc = /^calc\(([-\d.]+)% ([+-]) ([\d.]+)px\)$/.exec(value);
     if (calc) return space * Number(calc[1]) / 100 + (calc[2] === "+" ? 1 : -1) * Number(calc[3]);
-    throw new Error("无法确定视频画面的对齐位置，请手动框选。");
+    throw new Error("[LOC-001] 无法确定视频画面的对齐位置，请手动框选。");
   }
 
   function pictureBox(video, box) {
-    if (!video.videoWidth || !video.videoHeight) throw new Error("视频画面尚未就绪，请在直播开始播放后重试。");
+    if (!video.videoWidth || !video.videoHeight) throw new Error("[LOC-002] 视频画面尚未就绪，请在直播开始播放后重试。");
     const style = getComputedStyle(video);
     const px = value => parseFloat(value) || 0;
     const left = px(style.borderLeftWidth) + px(style.paddingLeft);
@@ -59,7 +59,7 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     const borderBox = style.boxSizing === "border-box";
     const width = px(style.width) - (borderBox ? insetX : 0);
     const height = px(style.height) - (borderBox ? insetY : 0);
-    if (width <= 0 || height <= 0) throw new Error("视频画面尚未显示，请在直播开始播放后重试。");
+    if (width <= 0 || height <= 0) throw new Error("[LOC-003] 视频画面尚未显示，请在直播开始播放后重试。");
     const scaleX = box.width / (width + insetX), scaleY = box.height / (height + insetY);
     let w = width, h = height;
     if (style.objectFit !== "fill") {
@@ -70,12 +70,12 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
       h = video.videoHeight * scales[style.objectFit];
     }
     const positions = style.objectPosition.match(/calc\([^)]*\)|\S+/g);
-    if (positions.length !== 2) throw new Error("无法确定视频画面的对齐位置，请手动框选。");
+    if (positions.length !== 2) throw new Error("[LOC-004] 无法确定视频画面的对齐位置，请手动框选。");
     const [posX, posY] = positions;
     const x = positionOffset(posX, width - w), y = positionOffset(posY, height - h);
     const x1 = Math.max(0, x), y1 = Math.max(0, y);
     const x2 = Math.min(width, x + w), y2 = Math.min(height, y + h);
-    if (!(x2 > x1 && y2 > y1)) throw new Error("未找到可见的视频画面，请检查播放器或手动框选。");
+    if (!(x2 > x1 && y2 > y1)) throw new Error("[LOC-005] 未找到可见的视频画面，请检查播放器或手动框选。");
     return { left: box.left + (left + x1) * scaleX, top: box.top + (top + y1) * scaleY,
       width: (x2 - x1) * scaleX, height: (y2 - y1) * scaleY };
   }
@@ -85,14 +85,14 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     if (scope === "viewport") return { viewport: vp };
     if (scope === "element") {
       const box = globalThis.__liveAudioSyncElement?.bounds();
-      if (!box) throw new Error("请先选择当前网页中可见的组件。已移除或移出画面的组件需要重新选择。");
+      if (!box) throw new Error("[LOC-006] 请先选择当前网页中可见的组件。已移除或移出画面的组件需要重新选择。");
       return { viewport: vp, rect: { x: box.left / vp.width, y: box.top / vp.height,
         width: box.width / vp.width, height: box.height / vp.height }, label: "网页组件" };
     }
     if (scope === "manual") {
       if (!manual || Math.abs(manual.viewport.width - vp.width) > 2 || Math.abs(manual.viewport.height - vp.height) > 2 ||
         Math.abs((manual.viewport.scrollX ?? vp.scrollX) - vp.scrollX) > 2 || Math.abs((manual.viewport.scrollY ?? vp.scrollY) - vp.scrollY) > 2) {
-        throw new Error("手动区域尚未设置，或网页滚动/窗口尺寸已改变，请重新框选播放器区域。");
+        throw new Error("[LOC-007] 手动区域尚未设置，或网页滚动/窗口尺寸已改变，请重新框选播放器区域。");
       }
       return { viewport: vp, rect: manual.rect, label: "手动区域" };
     }
@@ -101,13 +101,13 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     if (onSite("qie.tv")) liveSelector = "#live-room-player";
     const frame = tencent ? tencentFrame() : null;
     if (resize && tencent) watchFrame(frame);
-    if (frame && !frame.contentDocument) throw new Error("无法读取腾讯体育播放器，请选择「手动框选」。");
+    if (frame && !frame.contentDocument) throw new Error("[LOC-008] 无法读取腾讯体育播放器，请选择「手动框选」。");
     const root = frame?.contentDocument || document.querySelector(tencent ? "#live-box" : liveSelector || "#live-player") || document;
     const videos = [...root.querySelectorAll("video")].map(video => ({ video, box: video.getBoundingClientRect() }))
       .filter(({ video, box }) => box.width >= 120 && box.height >= 80 && getComputedStyle(video).visibility !== "hidden")
       .sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height);
     const selected = videos[0];
-    if (!selected) throw new Error("未找到可见播放器。请先正常播放直播，或选择「手动框选」。");
+    if (!selected) throw new Error("[LOC-009] 未找到可见播放器。请先正常播放直播，或选择「手动框选」。");
     const { video } = selected;
     if (video !== observedVideo) {
       if (observedVideo) resize?.unobserve(observedVideo);
@@ -120,7 +120,7 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
       const scaleX = bounds.width / frame.offsetWidth, scaleY = bounds.height / frame.offsetHeight;
       if (!(scaleX > 0 && scaleY > 0) || left < -2 || top < -2 ||
         left + width > frame.clientWidth + 2 || top + height > frame.clientHeight + 2) {
-        throw new Error("视频未完整显示在腾讯体育播放器内，请手动框选可见区域。");
+        throw new Error("[LOC-010] 视频未完整显示在腾讯体育播放器内，请手动框选可见区域。");
       }
       left = bounds.left + (frame.clientLeft + left) * scaleX;
       top = bounds.top + (frame.clientTop + top) * scaleY;
@@ -128,7 +128,7 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
       height *= scaleY;
     }
     if (left < -2 || top < -2 || left + width > vp.width + 2 || top + height > vp.height + 2) {
-      throw new Error("播放器未完整显示在网页内。请滚动到完整画面后重新启动，或手动框选可见区域。");
+      throw new Error("[LOC-011] 播放器未完整显示在网页内。请滚动到完整画面后重新启动，或手动框选可见区域。");
     }
     const x = Math.max(0, left), y = Math.max(0, top);
     return { viewport: vp, rect: { x: x / vp.width, y: y / vp.height,
@@ -173,7 +173,7 @@ export function locatePlayer(sessionId, scope = "player", manual = null) {
     if (scope === "element") {
       try {
         void chrome.runtime.sendMessage({ channel: "live-audio-sync", target: "worker", type: "REGION_CHANGED",
-          sessionId, error: "源网页已离开，请重新选择组件。" }).catch(() => {});
+          sessionId, error: "[LOC-012] 源网页已离开，请重新选择组件。" }).catch(() => {});
       } catch { /* Extension already unloaded. */ }
     }
   }

@@ -13,7 +13,7 @@ export const ACTIVE_PHASES = new Set(["capturing", "running", "interrupted"]);
 
 export function normalizeDelay(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new TypeError("延迟必须是有效数字。");
+    throw new TypeError("[CORE-001] 延迟必须是有效数字。");
   }
   return Math.round(Math.min(MAX_DELAY, Math.max(0, value)) * 10) / 10;
 }
@@ -26,20 +26,32 @@ export function idleState(delay = DEFAULT_DELAY) {
   };
 }
 
-export function errorText(error) {
-  const name = error?.name || "Error";
-  const descriptions = {
-    NotAllowedError: "Chrome 未允许采集。请回到要采集的网页，再点击扩展图标。",
-    NotFoundError: "找不到标签页音频流。请确认网页仍在播放，然后重新启动。",
-    NotReadableError: "Chrome 无法读取标签页采集流。请停止其他采集扩展，必要时刷新网页后重新启动。",
-    AbortError: "音频采集被取消，请重新启动。",
-    TimeoutError: "音频采集或输出启动超时，已释放资源。请回到网页重新启动。",
+// The first line is the public summary. Keep the original code and details
+// when an error crosses the viewer, offscreen document and worker as a string.
+export function errorText(error, summary) {
+  const message = String(error?.message ?? error ?? "").trim();
+  if (/^\[[A-Z][A-Z0-9]*-\d{3}\] /.test(message)) return message;
+  if (!error) return summary;
+  const detail = error.name ? `${error.name}: ${message}` : message;
+  return detail ? `${summary}\n${detail.slice(0, 2000)}${detail.length > 2000 ? "…" : ""}` : summary;
+}
+
+export function rethrowAt(summary) {
+  return error => { throw new Error(errorText(error, summary), { cause: error }); };
+}
+
+export function captureError(error, summary) {
+  const hints = {
+    NotAllowedError: "请回到要采集的网页，再点击扩展图标。",
+    NotFoundError: "请确认直播页仍在播放，然后重新启动。",
+    NotReadableError: "请停止其他采集扩展，必要时刷新网页后重试。",
+    AbortError: "采集被取消，请重新启动。",
   };
-  return descriptions[name] || String(error?.message || "发生未知错误，请重新启动。");
+  return errorText(error, summary + (hints[error?.name] || ""));
 }
 
 // Late getUserMedia results must be stopped after a timeout/cancellation.
-export function withTimeout(promise, ms, onLateResolve = () => {}) {
+export function withTimeout(promise, ms, onLateResolve = () => {}, timeoutMessage = "[CORE-002] 操作超时。") {
   let expired = false;
   let timer;
   return Promise.race([
@@ -50,7 +62,7 @@ export function withTimeout(promise, ms, onLateResolve = () => {}) {
     new Promise((_, reject) => {
       timer = setTimeout(() => {
         expired = true;
-        reject(new DOMException("操作超时", "TimeoutError"));
+        reject(new DOMException(`${timeoutMessage}\n等待上限 ${ms} ms`, "TimeoutError"));
       }, ms);
     }),
   ]).finally(() => clearTimeout(timer));

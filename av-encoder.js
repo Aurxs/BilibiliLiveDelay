@@ -1,4 +1,5 @@
 import { VIDEO_RATE, initSegment, mediaSegment } from "./fragmented-mp4.js";
+import { errorText, rethrowAt } from "./shared.js";
 import { measureAacPriming } from "./aac-priming.js";
 import { cropPixels, outputSize, encoderConfig, videoMime } from "./video-options.js";
 
@@ -15,7 +16,7 @@ export class CaptureClock {
     const sampleTime = Math.round(this.audioFrames * VIDEO_RATE / rate);
     const correction = sampleTime - elapsed;
     if (this.correction !== undefined && Math.abs(correction - this.correction) > 250000) {
-      throw new Error("采集音频时间戳发生跳变，已停止以免音画失步。");
+      throw new Error("[ENC-001] 采集音频时间戳发生跳变，已停止以免音画失步。");
     }
     this.correction = correction;
     this.audioFrames += frames;
@@ -47,22 +48,22 @@ export class AVEncoder {
 
   async start(videoTrack, audioTrack, rate, channels) {
     if (!globalThis.VideoEncoder || !globalThis.AudioEncoder || !globalThis.AudioDecoder || !globalThis.MediaStreamTrackProcessor) {
-      throw new Error("音画模式需要 WebCodecs 视频和音频编码支持，请更新浏览器或使用纯音频模式。");
+      throw new Error("[ENC-002] 音画模式需要 WebCodecs 视频和音频编码支持，请更新浏览器或使用纯音频模式。");
     }
     this.rate = rate;
     this.channels = channels;
     const audioConfig = { codec: "mp4a.40.2", sampleRate: rate, numberOfChannels: channels, bitrate: 128000 };
-    if (!(await AudioEncoder.isConfigSupported(audioConfig)).supported) throw new Error("此浏览器不支持 WebCodecs AAC 编码，可使用纯音频模式。");
+    if (!(await AudioEncoder.isConfigSupported(audioConfig)).supported) throw new Error("[ENC-003] 此浏览器不支持 WebCodecs AAC 编码，可使用纯音频模式。");
     if (this.closed) return;
     this.calibration = measureAacPriming(audioConfig, this.abort.signal);
-    const priming = await this.calibration;
+    const priming = await this.calibration.catch(rethrowAt("[ENC-012] AAC 编解码校准失败。"));
     if (this.closed) return;
     this.videoLead = Math.round(priming * VIDEO_RATE / rate);
     const callbacks = type => ({ output: (chunk, meta) => {
       if (!this.closed) {
-        try { this.output(type, chunk, meta); } catch (error) { this.onError(error); }
+        try { this.output(type, chunk, meta); } catch (error) { this.onError(errorText(error, `[ENC-013] 无法处理编码输出（${type}）。`)); }
       }
-    }, error: error => { if (!this.closed) this.onError(error); } });
+    }, error: error => { if (!this.closed) this.onError(errorText(error, `[ENC-014] 浏览器编码器报错（${type}）。`)); } });
     this.audio = new AudioEncoder(callbacks("audio"));
     this.audio.configure(audioConfig);
     this.video = new VideoEncoder(callbacks("video"));
@@ -76,16 +77,16 @@ export class AVEncoder {
     const task = (async () => {
       while (!this.closed) {
         const { done, value } = await reader.read();
-        if (done) { if (!this.closed) throw new Error("音画采集轨道已结束。"); break; }
+        if (done) { if (!this.closed) throw new Error("[ENC-004] 音画采集轨道已结束。"); break; }
         try { if (!this.closed) await encode(value); } finally { value.close(); }
       }
-    })().catch(error => { if (!this.closed) this.onError(error); });
+    })().catch(error => { if (!this.closed) this.onError(errorText(error, `[ENC-015] 读取或编码采集轨道失败（${track.kind}）。`)); });
     this.tasks.push(task);
   }
 
   encodeAudio(frame) {
-    if (frame.sampleRate !== this.rate || frame.numberOfChannels !== this.channels) throw new Error("采集音频格式发生变化，请重新启动。");
-    if (this.audio.encodeQueueSize > 100) throw new Error("音频编码持续积压，请重新启动。");
+    if (frame.sampleRate !== this.rate || frame.numberOfChannels !== this.channels) throw new Error("[ENC-005] 采集音频格式发生变化，请重新启动。");
+    if (this.audio.encodeQueueSize > 100) throw new Error("[ENC-006] 音频编码持续积压，请重新启动。");
     const now = performance.now();
     const time = this.clock.observeAudio(frame.timestamp, frame.numberOfFrames, this.rate, now * 1000);
     if (this.lastClock === undefined || time - this.lastClock >= VIDEO_RATE) {
@@ -106,7 +107,7 @@ export class AVEncoder {
     if (this.encodingPreset !== preset) {
       const size = outputSize(rect, preset, this.geometry && this.geometry.sourceWidth / this.geometry.sourceHeight);
       const config = encoderConfig(preset, size);
-      if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("此浏览器不支持所选画质的 WebCodecs H.264 编码。");
+      if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("[ENC-007] 此浏览器不支持所选画质的 WebCodecs H.264 编码。");
       // Deliver old callbacks before associating output with the new format.
       if (!this.closed && this.encodingPreset) await this.video.flush();
       if (this.closed) return;
@@ -138,13 +139,13 @@ export class AVEncoder {
       const data = new Uint8Array(description);
       const old = this.descriptions[type];
       if (old && (old.length !== data.length || old.some((v, i) => v !== data[i]))) {
-        if (!video) throw new Error("音频编码格式已改变，请重新启动。");
+        if (!video) throw new Error("[ENC-008] 音频编码格式已改变，请重新启动。");
         this.needsVideoInit = true;
       }
       this.descriptions[type] = data;
     }
     if (video && this.needsVideoInit) {
-      if (chunk.type !== "key" || !this.descriptions.video) throw new Error("新画质缺少可解码的起始帧。");
+      if (chunk.type !== "key" || !this.descriptions.video) throw new Error("[ENC-009] 新画质缺少可解码的起始帧。");
       format = { ...this.size, description: this.descriptions.video, mime: videoMime(this.encodingPreset || this.preset) };
       this.needsVideoInit = false;
     }
@@ -156,10 +157,10 @@ export class AVEncoder {
     if (video && queue.length) {
       const last = queue.at(-1);
       last.duration = time - last.time;
-      if (last.duration <= 0 || last.duration > VIDEO_RATE * 8) throw new Error("视频时间戳中断，请重新启动。");
+      if (last.duration <= 0 || last.duration > VIDEO_RATE * 8) throw new Error("[ENC-010] 视频时间戳中断，请重新启动。");
     }
     this.bytes += chunk.byteLength;
-    if (this.bytes > this.maxBytes || queue.length >= 800) throw new Error("等待音画编码数据超时或积压过多，请重新启动。");
+    if (this.bytes > this.maxBytes || queue.length >= 800) throw new Error("[ENC-011] 等待音画编码数据超时或积压过多，请重新启动。");
     const data = new Uint8Array(chunk.byteLength);
     chunk.copyTo(data);
     queue.push({ data, time, key: !video || chunk.type === "key", duration: video ? 0 : 1024, format });

@@ -18,7 +18,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   let operation;
   try {
     if (["DELAY", "QUALITY"].includes(message.type) && message.sessionId &&
-        (engine !== avEngine || !engine.session || engine.state.sessionId !== message.sessionId)) throw new Error("播放已结束。");
+        (engine !== avEngine || !engine.session || engine.state.sessionId !== message.sessionId)) throw new Error("[OFF-001] 播放已结束。");
     switch (message.type) {
       case "STATE": operation = engine.snapshot(); break;
       case "CLEANUP": operation = engine.cleanupPromise || Promise.resolve(); break;
@@ -32,8 +32,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "INTERRUPT": operation = engine.fail(engine.session, "interrupted", message.reason); break;
       default: return;
     }
-    Promise.resolve(operation).then(() => respond({ ok: true, state: engine.snapshot() }), error => respond({ ok: false, error: errorText(error) }));
-  } catch (error) { respond({ ok: false, error: errorText(error) }); }
+    Promise.resolve(operation).then(() => respond({ ok: true, state: engine.snapshot() }), error => respond({ ok: false, error: errorText(error, `[OFF-002] 引擎操作失败（${message.type}）。`) }));
+  } catch (error) { respond({ ok: false, error: errorText(error, `[OFF-003] 无法执行引擎指令（${message.type}）。`) }); }
   return true;
 });
 

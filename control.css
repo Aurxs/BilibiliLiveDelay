@@ -42,10 +42,10 @@ button:hover { filter: brightness(.97); }button:disabled { opacity: .45; cursor:
 .footnote { font-size: 11px; color: #858a94; line-height: 1.6; margin: 14px 0 0; }
 .actions { display: flex; gap: 10px; }.actions button { flex: 1; padding: 11px; font-weight: 550; }
 .primary { background: #2769d3; color: white; border-color: #2769d3; }.secondary { background: white; }
-footer { text-align: center; color: #858a94; font-size: 11px; line-height: 1.8; margin: 17px 0 0; }
 .error { color: #a54825; background: #fff0e7; border-radius: 8px; padding: 12px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
 .toolbar-popup { width: 380px; max-height: 600px; overflow-y: auto; }
+#error { margin: 8px 0; }
 .toolbar-popup main { padding: 10px 16px; }
 .toolbar-popup header { margin-bottom: 12px; }
 .toolbar-popup h1 { font-size: 18px; }
@@ -68,7 +68,6 @@ select:disabled { opacity: .55; cursor: default; }
 .viewer-link { display:block; margin:9px auto 0; }
 .toolbar-popup .mode-row { margin:4px 2px 8px; }
 .toolbar-popup .viewer-link { margin-top:4px; }
-.toolbar-popup footer { margin-top: 6px; line-height: 1.4; }
 .video-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .video-fields label { font-size:11px; color:#747983; }
 .video-fields select { display:block; width:100%; margin-top:4px; font-size:12px; }
@@ -77,7 +76,7 @@ select:disabled { opacity: .55; cursor: default; }
 .toolbar-popup .actions { position:sticky; bottom:0; background:#f4f5f7; padding:6px 0; }
 @media (prefers-color-scheme: dark) {
   :root { color: #e9eaf0; background: #202124; }.card { background: #2b2d31; border-color: #3c3f45; }
-  .detail, .eyebrow, header p, .range-labels { color: #adb1bb; }.footnote, footer { color: #a5aab5; }
+  .detail, .eyebrow, header p, .range-labels { color: #adb1bb; }.footnote { color: #a5aab5; }
   button { background: #34373d; border-color: #484c55; }.secondary { background: #2b2d31; }
   .primary { background: #347ae9; border-color: #347ae9; }.text-button { background: none; color: #86b5ff; }
   .error { color: #ffd0b9; background: #473128; }

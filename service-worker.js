@@ -1,4 +1,4 @@
-import { CHANNEL, DEFAULT_DELAY, formatBadgeDelay, normalizeDelay, normalizeMode, idleState, errorText, withTimeout } from "./shared.js";
+import { CHANNEL, DEFAULT_DELAY, formatBadgeDelay, normalizeDelay, normalizeMode, idleState, errorText, rethrowAt, withTimeout } from "./shared.js";
 import { videoOptions } from "./video-options.js";
 import { cancelElementPicker, pickElement } from "./element-picker.js";
 import { locatePlayer, releaseLocator } from "./player-locator.js";
@@ -34,8 +34,8 @@ async function ensureOffscreen() {
 async function engineMessage(type, data = {}, timeout = 4000) {
   const result = await withTimeout(chrome.runtime.sendMessage({
     channel: CHANNEL, target: "offscreen", type, ...data,
-  }), timeout);
-  if (!result?.ok) throw new Error(result?.error || "音频引擎没有响应。");
+  }), timeout, undefined, `[SW-021] 后台引擎未及时响应（${type}）。`);
+  if (!result?.ok) throw new Error(result?.error || "[SW-001] 音频引擎没有响应。");
   return result.state;
 }
 
@@ -52,9 +52,9 @@ async function savedVideoOptions() {
 }
 async function locate(tabId, sessionId, scope, manual) {
   const results = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] },
-    func: locatePlayer, args: [sessionId, scope, manual] });
+    func: locatePlayer, args: [sessionId, scope, manual] }).catch(rethrowAt("[SW-028] 无法在当前网页定位播放器。"));
   const result = results[0]?.result;
-  if (!result || result.error) throw new Error(result?.error || "无法定位播放器，请手动框选或选择整个标签页。");
+  if (!result || result.error) throw new Error(errorText(result?.error, "[SW-002] 无法定位播放器，请手动框选或选择整个标签页。"));
   return result;
 }
 async function removeLocator(state) {
@@ -84,7 +84,7 @@ async function readState() {
     return {
       ...options, ...lastState, active: false, phase: "interrupted", contextState: "closed",
       bufferRemaining: 0, transitionRemaining: 0, pauseRemaining: 0,
-      error: "后台音频引擎已关闭，采集已释放。请回到网页点击扩展图标重新启动。",
+      error: "[SW-003] 后台音频引擎已关闭，采集已释放。请回到网页点击扩展图标重新启动。",
     };
   }
   return { ...options, ...(lastState || { ...idleState(await savedDelay()), mode: await savedMode() }) };
@@ -120,7 +120,7 @@ async function start(tab, requestedMode) {
   const mode = normalizeMode(requestedMode ?? await savedMode());
   await chrome.storage.local.set({ mode });
   if (!Number.isInteger(tab?.id) || !/^(https?|file):/.test(tab.url || "")) {
-    return remember({ ...idleState(delay), phase: "error", error: "请在正在播放音频的普通网页上点击扩展图标（不支持 Chrome 设置页等内部页面）。" });
+    return remember({ ...idleState(delay), phase: "error", error: "[SW-004] 请在正在播放音频的普通网页上点击扩展图标（不支持 Chrome 设置页等内部页面）。" });
   }
   const target = { id: tab.id, title: tab.title || "当前标签页" };
   const options = await savedVideoOptions();
@@ -133,18 +133,19 @@ async function start(tab, requestedMode) {
       let manual = null;
       if (options.region === "manual") {
         manual = (await chrome.storage.session.get("manualCrop")).manualCrop;
-        if (manual?.tabId !== tab.id || manual.url !== tab.url) throw new Error("请先为当前直播页框选播放器区域。");
+        if (manual?.tabId !== tab.id || manual.url !== tab.url) throw new Error("[SW-005] 请先为当前直播页框选播放器区域。");
       }
       geometry = await locate(tab.id, starting.sessionId, options.region, manual);
     }
-    await ensureOffscreen();
+    await ensureOffscreen().catch(rethrowAt("[SW-024] 无法启动后台采集页面。"));
     // Drain any previous terminal cleanup before obtaining a fresh short-lived
     // stream ID; never race a new capture against a closing native encoder.
     await engineMessage("CLEANUP", {}, 7000);
     if (mode === "av") {
       // Create the consumer before issuing a short-lived capture ID. Keeping it
       // inactive preserves the source tab's capture authorization and focus.
-      const viewer = await chrome.tabs.create({ url: chrome.runtime.getURL(`viewer.html#${starting.sessionId}`), active: false });
+      const viewer = await chrome.tabs.create({ url: chrome.runtime.getURL(`viewer.html#${starting.sessionId}`), active: false })
+        .catch(rethrowAt("[SW-025] 无法创建延迟播放标签页。"));
       starting.viewerTabId = viewer.id;
       // Honor an explicit Chrome tab/site mute before any delayed output can
       // start. This changes only our output tab, never the website's player.
@@ -153,7 +154,8 @@ async function start(tab, requestedMode) {
     }
     // Official Chrome 116+ pattern: create consumer first, then obtain a fresh,
     // single-use ID in the worker. Never persist it or set consumerTabId.
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: target.id });
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: target.id })
+      .catch(rethrowAt("[SW-026] 无法取得采集授权，请回到直播页点击扩展图标。"));
     const pending = engineMessage("START", { data: {
       streamId, tabId: target.id, tabTitle: target.title,
       sessionId: starting.sessionId, delay, mode, viewerTabId: starting.viewerTabId, ...options, geometry,
@@ -163,7 +165,7 @@ async function start(tab, requestedMode) {
     // waiting for START first creates a cycle and its initialization times out.
     // Promise.all also observes both failures if activation or capture fails.
     const [result] = await Promise.all([pending, mode === "av"
-      ? chrome.tabs.update(starting.viewerTabId, { active: true }) : Promise.resolve()]);
+      ? chrome.tabs.update(starting.viewerTabId, { active: true }).catch(rethrowAt("[SW-027] 无法激活延迟播放标签页。")) : Promise.resolve()]);
     if (!result.active) { await removeLocator(starting); await closeViewer(starting); await closeOffscreen(); }
     return remember(result);
   } catch (error) {
@@ -171,7 +173,7 @@ async function start(tab, requestedMode) {
     await removeLocator(starting);
     await closeViewer(starting);
     await closeOffscreen();
-    return remember({ ...starting, active: false, phase: "error", error: `${errorText(error)} 请回到目标网页点击扩展图标重试。` });
+    return remember({ ...starting, active: false, phase: "error", error: errorText(error, "[SW-022] 启动失败，请回到目标网页重试。") });
   }
 }
 
@@ -192,14 +194,14 @@ async function stop() {
 
 async function openCropPicker(tabId) {
   const state = await readState();
-  if (state.active) throw new Error("请先停止延迟，再框选区域。");
+  if (state.active) throw new Error("[SW-006] 请先停止延迟，再框选区域。");
   const tab = await chrome.tabs.get(tabId);
-  if (!tab.active || !/^(https?|file):/.test(tab.url || "")) throw new Error("请在直播网页上点击图标并框选区域。");
+  if (!tab.active || !/^(https?|file):/.test(tab.url || "")) throw new Error("[SW-007] 请在直播网页上点击图标并框选区域。");
   const geometry = await locate(tabId, null, "viewport", null);
   const current = () => chrome.tabs.query({ active: true, windowId: tab.windowId });
-  if ((await current())[0]?.id !== tabId) throw new Error("当前网页已切换，请回到直播页重新框选。");
-  const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 85 });
-  if ((await current())[0]?.id !== tabId) throw new Error("预览期间网页已切换，请回到直播页重新框选。");
+  if ((await current())[0]?.id !== tabId) throw new Error("[SW-008] 当前网页已切换，请回到直播页重新框选。");
+  const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 85 }).catch(rethrowAt("[SW-029] 无法截取当前网页用于框选。"));
+  if ((await current())[0]?.id !== tabId) throw new Error("[SW-009] 预览期间网页已切换，请回到直播页重新框选。");
   const key = crypto.randomUUID();
   const picker = { key, image, tabId, url: tab.url, title: tab.title, viewport: geometry.viewport, createdAt: Date.now() };
   await chrome.storage.session.set({ cropPicker: picker });
@@ -212,12 +214,12 @@ async function cropPicker(message) {
   const { cropPicker: picker } = await chrome.storage.session.get("cropPicker");
   if (!picker || picker.key !== message.key || Date.now() - picker.createdAt > 300000) {
     if (picker && Date.now() - picker.createdAt > 300000) await chrome.storage.session.remove("cropPicker");
-    throw new Error("框选已过期，请回到直播页重新框选。");
+    throw new Error("[SW-010] 框选已过期，请回到直播页重新框选。");
   }
   if (message.type === "CROP_DATA") return picker;
   const rect = message.rect;
   if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
-    rect.x < 0 || rect.y < 0 || rect.width < 0.03 || rect.height < 0.03 || rect.x + rect.width > 1.001 || rect.y + rect.height > 1.001) throw new Error("请框选有效的视频区域。");
+    rect.x < 0 || rect.y < 0 || rect.width < 0.03 || rect.height < 0.03 || rect.x + rect.width > 1.001 || rect.y + rect.height > 1.001) throw new Error("[SW-011] 请框选有效的视频区域。");
   await chrome.storage.session.set({ manualCrop: { tabId: picker.tabId, url: picker.url, viewport: picker.viewport, rect } });
   await chrome.storage.session.remove("cropPicker");
   await chrome.tabs.update(picker.tabId, { active: true });
@@ -236,11 +238,11 @@ async function setDelay(value, sessionId) {
 async function viewerCommand(message, tabId) {
   const state = await readState();
   if (!state.active || state.mode !== "av" || state.viewerTabId !== tabId || state.sessionId !== message.sessionId) {
-    throw new Error("此播放页的采集已结束。");
+    throw new Error("[SW-012] 此播放页的采集已结束。");
   }
   if (message.type === "DELAY") {
     if (message.step === undefined) return setDelay(message.delay, state.sessionId);
-    if (![-0.5, -0.1, 0.1, 0.5].includes(message.step)) throw new Error("无效的微调步进。");
+    if (![-0.5, -0.1, 0.1, 0.5].includes(message.step)) throw new Error("[SW-013] 无效的微调步进。");
     return setDelay(state.delay + message.step, state.sessionId);
   }
   const next = await engineMessage("QUALITY", { sessionId: state.sessionId, quality: message.quality });
@@ -289,7 +291,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "DELAY": operation = enqueue(() => setDelay(message.delay)); break;
       case "VIDEO_OPTIONS": operation = enqueue(async () => {
         const state = await readState();
-        if (state.active) throw new Error("请先停止延迟，再切换区域或画质。");
+        if (state.active) throw new Error("[SW-014] 请先停止延迟，再切换区域或画质。");
         const options = videoOptions(message.options);
         await chrome.storage.local.set({ videoOptions: options });
         return remember({ ...state, ...options });
@@ -297,9 +299,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "CANCEL_ELEMENT_PICKER":
       case "ELEMENT_PICKER": operation = enqueue(async () => {
         const state = await readState();
-        if (state.active) throw new Error("请先停止延迟，再选择组件。");
+        if (state.active) throw new Error("[SW-015] 请先停止延迟，再选择组件。");
         const tab = await chrome.tabs.get(message.tabId);
-        if (!tab.active || !/^(https?|file):/.test(tab.url || "")) throw new Error("请在目标网页上点击扩展图标，再选择组件。");
+        if (!tab.active || !/^(https?|file):/.test(tab.url || "")) throw new Error("[SW-016] 请在目标网页上点击扩展图标，再选择组件。");
         await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] },
           func: message.type === "CANCEL_ELEMENT_PICKER" ? cancelElementPicker : pickElement });
         return state;
@@ -307,7 +309,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "CROP_PICKER": operation = enqueue(() => openCropPicker(message.tabId)); break;
       case "MODE": operation = enqueue(async () => {
         const state = await readState();
-        if (state.active) throw new Error("请先停止延迟，再切换模式。");
+        if (state.active) throw new Error("[SW-017] 请先停止延迟，再切换模式。");
         const mode = normalizeMode(message.mode);
         await chrome.storage.local.set({ mode });
         return remember({ ...state, mode });
@@ -318,15 +320,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return state;
       }); break;
       case "START": operation = enqueue(async () => {
-        if (!Number.isInteger(message.tabId)) throw new Error("请在目标网页点击扩展图标，再点击开始延迟。");
+        if (!Number.isInteger(message.tabId)) throw new Error("[SW-018] 请在目标网页点击扩展图标，再点击开始延迟。");
         // Opening the toolbar popup grants activeTab. Pin its tab ID so focus
         // changes cannot accidentally select another capture target.
-        return start(await chrome.tabs.get(message.tabId), message.mode);
+        const tab = await chrome.tabs.get(message.tabId)
+          .catch(rethrowAt("[SW-030] 原标签页已关闭或无法访问，请回到直播页重试。"));
+        return start(tab, message.mode);
       }); break;
       default: return;
     }
   } else { return; }
-  Promise.resolve(operation).then(state => respond({ ok: true, state }), error => respond({ ok: false, error: errorText(error) }));
+  Promise.resolve(operation).then(state => respond({ ok: true, state }), error => respond({ ok: false, error: errorText(error, `[SW-023] 后台无法完成操作（${message.type}）。`) }));
   return true;
 });
 
@@ -344,7 +348,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   void chrome.storage.session.get("cropPicker").then(({ cropPicker: picker }) => {
     if (picker?.pickerTabId === tabId || picker?.tabId === tabId) return chrome.storage.session.remove("cropPicker");
   }).catch(() => {});
-  void enqueue(() => interruptTab(tabId, "采集标签页或延迟播放页已关闭，资源已释放，网页恢复原声。请重新启动。" )).catch(console.error);
+  void enqueue(() => interruptTab(tabId, "[SW-019] 采集标签页或延迟播放页已关闭，资源已释放，网页恢复原声。请重新启动。" )).catch(console.error);
 });
 
 chrome.tabCapture.onStatusChanged.addListener(info => {
@@ -353,7 +357,7 @@ chrome.tabCapture.onStatusChanged.addListener(info => {
     // A late 'stopped' event from the previous session must not kill a new one.
     const captures = await chrome.tabCapture.getCapturedTabs();
     if (captures.some(capture => capture.tabId === info.tabId && ["active", "pending"].includes(capture.status))) return;
-    await interruptTab(info.tabId, "Chrome 已结束标签页音频采集，已恢复网页原声。请回到网页点击扩展图标重新启动。");
+    await interruptTab(info.tabId, "[SW-020] Chrome 已结束标签页音频采集，已恢复网页原声。请回到网页点击扩展图标重新启动。");
   }).catch(console.error);
 });
 

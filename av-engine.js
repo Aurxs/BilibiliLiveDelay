@@ -1,4 +1,4 @@
-import { AV_CHANNEL, idleState, normalizeDelay, errorText, withTimeout } from "./shared.js";
+import { AV_CHANNEL, idleState, normalizeDelay, captureError, errorText, withTimeout } from "./shared.js";
 import { VIDEO_PRESETS, videoOptions, captureSize, queueBudget, encoderConfig, videoMime } from "./video-options.js";
 import { AVEncoder } from "./av-encoder.js";
 
@@ -62,28 +62,30 @@ export class AVEngine {
         if (changed) this.emit(); // Status transitions only; no worker heartbeat.
       }
       if (data.type === "ERROR") void this.fail(session, "error", data.error);
-      if (data.type === "CLOSED") void this.fail(session, "interrupted", "延迟播放页已关闭，采集已释放，网页恢复原声。");
+      if (data.type === "CLOSED") void this.fail(session, "interrupted", "[AV-001] 延迟播放页已关闭，采集已释放，网页恢复原声。");
     };
     try {
-      if (options.region !== "tab" && !geometry?.rect) throw new Error("播放器区域定位失败，请重新启动或手动框选。");
+      if (options.region !== "tab" && !geometry?.rect) throw new Error("[AV-002] 播放器区域定位失败，请重新启动或手动框选。");
       const size = captureSize(preset, geometry);
       const stream = await withTimeout(this.mediaDevices.getUserMedia({
         audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId } },
         video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: streamId,
           maxWidth: size.width, maxHeight: size.height, minFrameRate: preset.fps, maxFrameRate: maxPresetFps } },
-      }), 12000, stopTracks);
+      }), 12000, stopTracks, "[AV-015] 等待浏览器提供音画采集流超时。").catch(error => {
+        throw new Error(captureError(error, "[AV-021] 浏览器无法提供标签页采集流。"), { cause: error });
+      });
       if (this.session !== session) { stopTracks(stream); return this.snapshot(); }
       session.stream = stream;
-      if (!stream.getAudioTracks().length || !stream.getVideoTracks().length) throw new Error("采集流缺少音轨或画面，请重新启动。");
+      if (!stream.getAudioTracks().length || !stream.getVideoTracks().length) throw new Error("[AV-003] 采集流缺少音轨或画面，请重新启动。");
       let audioTrack = stream.getAudioTracks()[0];
       let { sampleRate, channelCount } = audioTrack.getSettings();
       // Feed supported native formats straight to AAC. Use Web Audio to
       // resample/downmix unusual capture formats without a speaker connection.
       if (![44100, 48000].includes(sampleRate) || ![1, 2].includes(channelCount)) {
         const context = session.context = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-        await withTimeout(context.resume(), 4000);
+        await withTimeout(context.resume(), 4000, undefined, "[AV-016] 等待音轨转换启动超时。");
         if (this.session !== session) return this.snapshot();
-        if (context.state !== "running") throw new Error("音画音频处理无法启动，请重新启动。");
+        if (context.state !== "running") throw new Error("[AV-004] 音画音频处理无法启动，请重新启动。");
         session.audioSource = context.createMediaStreamSource(stream);
         session.audioDestination = context.createMediaStreamDestination();
         session.audioSource.connect(session.audioDestination);
@@ -107,21 +109,21 @@ export class AVEngine {
         onBytes: (bytes, mime) => {
           session.lastFragment = performance.now();
           session.inFlightBytes += bytes.byteLength;
-          if (session.inFlightBytes > session.budget.pending) throw new Error("播放页接收编码数据过慢，请重新启动或降低画质。");
+          if (session.inFlightBytes > session.budget.pending) throw new Error("[AV-005] 播放页接收编码数据过慢，请重新启动或降低画质。");
           session.unacknowledged.set(session.sequence, bytes.byteLength);
           session.encodedBytes += bytes.byteLength;
           this.state.encodedMbps = session.encodedBytes * 8 / 1_000_000 / Math.max(0.1, (performance.now() - session.recordingAt) / 1000);
           session.channel.postMessage({ type: "CHUNK", sequence: session.sequence++, bytes, mime });
         },
-        onError: error => void this.fail(session, "error", `音画编码失败：${errorText(error)}`) });
+        onError: error => void this.fail(session, "error", errorText(error, "[AV-017] 音画编码失败。")) });
       for (const track of stream.getTracks()) {
-        const ended = () => void this.fail(session, "interrupted", "标签页音画采集已结束。请回到直播网页重新启动。");
+        const ended = () => void this.fail(session, "interrupted", "[AV-006] 标签页音画采集已结束。请回到直播网页重新启动。");
         track.addEventListener("ended", ended);
         session.listeners.push(() => track.removeEventListener("ended", ended));
       }
       session.configReady = true;
       session.channel.postMessage(config());
-      await withTimeout(consumerReady, 8000);
+      await withTimeout(consumerReady, 8000, undefined, "[AV-018] 等待延迟播放页确认就绪超时。");
       if (this.session !== session) return this.snapshot();
       session.lastFragment = session.recordingAt = performance.now();
       session.encodedBytes = 0;
@@ -129,18 +131,18 @@ export class AVEngine {
       if (this.session !== session) return this.snapshot();
       session.timer = setInterval(() => {
         if (performance.now() - session.lastFragment > 15000) {
-          void this.fail(session, "error", "长时间未收到完整的音画分片，已停止采集。");
+          void this.fail(session, "error", "[AV-007] 长时间未收到完整的音画分片，已停止采集。");
           return;
         }
         if (session.context && session.context.state !== "running") void this.recover(session);
         // Hidden silent tabs can have timers batched once per minute by Chrome.
         // Closing a viewer is handled immediately via CLOSED/tabs.onRemoved.
         if (performance.now() - session.lastHeartbeat > 120000) {
-          void this.fail(session, "error", "延迟播放页长时间无响应，已停止采集。请重新启动。");
+          void this.fail(session, "error", "[AV-008] 延迟播放页长时间无响应，已停止采集。请重新启动。");
         }
       }, 3000);
       return this.snapshot();
-    } catch (error) { await this.fail(session, "error", errorText(error)); return this.snapshot(); }
+    } catch (error) { await this.fail(session, "error", errorText(error, "[AV-019] 音画采集或编码启动失败，请回到直播页重试。")); return this.snapshot(); }
   }
   setDelay(value) {
     this.state.delay = normalizeDelay(value);
@@ -150,15 +152,15 @@ export class AVEngine {
   }
   async setQuality(quality) {
     const session = this.session;
-    if (!session?.encoder || !Object.hasOwn(VIDEO_PRESETS, quality)) throw new Error("当前无法切换到所选画质。");
+    if (!session?.encoder || !Object.hasOwn(VIDEO_PRESETS, quality)) throw new Error("[AV-009] 当前无法切换到所选画质。");
     if (quality === this.state.quality) return;
     const preset = VIDEO_PRESETS[quality];
-    if (!(await VideoEncoder.isConfigSupported(encoderConfig(preset, preset))).supported) throw new Error("此设备不支持所选画质。");
+    if (!(await VideoEncoder.isConfigSupported(encoderConfig(preset, preset))).supported) throw new Error("[AV-010] 此设备不支持所选画质。");
     const videoTrack = session.stream.getVideoTracks()[0];
     const size = captureSize(preset, session.encoder.geometry);
     try { await applyVideoPreset(videoTrack, size, preset.fps); }
-    catch { throw new Error("当前采集不支持所选画质。"); }
-    if (this.session !== session) throw new Error("播放已结束。");
+    catch (error) { throw new Error(errorText(error, "[AV-011] 当前采集不支持所选画质。")); }
+    if (this.session !== session) throw new Error("[AV-012] 播放已结束。");
     session.encoder.preset = preset;
     // Older, higher-bitrate fragments can still be waiting at each stage.
     const budget = queueBudget(preset.bitrate);
@@ -172,7 +174,7 @@ export class AVEngine {
   async setRegion({ sessionId, geometry, error }) {
     const session = this.session;
     if (!session || this.state.sessionId !== sessionId) return this.snapshot();
-    if (error || !geometry?.rect) await this.fail(session, "interrupted", error || "播放器区域已丢失，请重新启动。");
+    if (error || !geometry?.rect) await this.fail(session, "interrupted", errorText(error, "[AV-013] 播放器区域已丢失，请重新启动。"));
     else {
       if (session.encoder) session.encoder.geometry = geometry;
       Object.assign(this.state, { sourceWidth: geometry.sourceWidth, sourceHeight: geometry.sourceHeight });
@@ -199,12 +201,13 @@ export class AVEngine {
     if (this.session !== session || session.recovering) return;
     session.recovering = true;
     this.emit();
+    let lastError;
     for (let attempt = 0; attempt < 3; attempt++) {
-      try { await withTimeout(session.context.resume(), 2000); } catch { /* bounded recovery */ }
+      try { await withTimeout(session.context.resume(), 2000, undefined, "[AV-020] 音频输出恢复超时。"); } catch (error) { lastError = error; }
       if (this.session !== session) return;
       if (session.context.state === "running") { session.recovering = false; this.emit(); return; }
     }
-    await this.fail(session, "error", "音画音频处理暂停后无法恢复，请重新启动。");
+    await this.fail(session, "error", errorText(lastError, "[AV-014] 音画音频处理暂停后无法恢复，请重新启动。"));
   }
   async fail(session, phase, error) {
     if (!session || this.session !== session) return;

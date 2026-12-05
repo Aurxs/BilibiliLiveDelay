@@ -12,10 +12,17 @@ if (manifest.manifest_version !== 3 || manifest.action.default_popup !== "contro
 for (const permission of manifest.permissions) {
   if (!["activeTab", "tabCapture", "offscreen", "storage", "scripting"].includes(permission)) throw new Error(`Unexpected permission: ${permission}`);
 }
-for (const name of [manifest.background.service_worker, "offscreen.html", "control.html", "control.js", "control.css", "viewer.html", "viewer.js", "av-engine.js", "av-playback.js", "crop.html", "crop.js", "av-encoder.js", "aac-priming.js", "fragmented-mp4.js", "player-locator.js", "element-picker.js"]) {
+for (const name of [manifest.background.service_worker, "offscreen.html", "control.html", "control.js", "control.css", "error-display.js", "error-display.css", "viewer.html", "viewer.js", "av-engine.js", "av-playback.js", "crop.html", "crop.js", "av-encoder.js", "aac-priming.js", "fragmented-mp4.js", "player-locator.js", "element-picker.js"]) {
   if (!fs.existsSync(path.join(root, name))) throw new Error(`Missing file: ${name}`);
 }
 const source = files.map(name => fs.readFileSync(path.join(root, name), "utf8")).join("\n");
+// Codes are stable source locations; a duplicate makes a screenshot ambiguous.
+const codes = source.match(/\[[A-Z][A-Z0-9]*-\d{3}\]/g) || [];
+const seen = new Set();
+for (const code of codes) {
+  if (seen.has(code)) throw new Error(`Duplicate runtime error code: ${code}`);
+  seen.add(code);
+}
 if (/chrome\.action\.onClicked\.addListener|chrome\.windows\.create/.test(source)) {
   throw new Error("Toolbar popup must not rely on action.onClicked or open separate windows.");
 }
