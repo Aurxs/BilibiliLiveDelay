@@ -9,7 +9,7 @@
 独立延迟浏览器标签页的声音，或同时延迟播放器画面与声音。
 专为 F1 双流观看场景制作，也适用于其他网页直播。
 
-[![Version](https://img.shields.io/badge/version-1.6.0-2769d3)](manifest.json)
+[![最新正式版](https://img.shields.io/github/v/release/Aurxs/BilibiliLiveDelay?label=version&color=2769d3)](https://github.com/Aurxs/BilibiliLiveDelay/releases/latest)
 [![Chrome](https://img.shields.io/badge/Chrome-116%2B-f0b429)](#quick-start)
 [![Manifest](https://img.shields.io/badge/Manifest-V3-6b5bd2)](manifest.json)
 [![License](https://img.shields.io/badge/license-MIT-27a46a)](LICENSE)
@@ -32,7 +32,7 @@
 
 它通过 Chrome 标签页捕获 API 获取浏览器输出，在本机完成缓冲与延迟播放。
 
-当前 GitHub 发布版本为 **[1.6.0](https://github.com/Aurxs/BilibiliLiveDelay/releases/tag/v1.6.0)**。
+**从 v1.6.0 起**，音画模式支持[点选网页组件](#capture-region)，可单独采集播放器或比分板。
 
 <a id="features"></a>
 
@@ -42,7 +42,7 @@
 | --- | --- |
 | 🎧 纯音频延迟 | 保持 Chrome 原视频播放，只延后声音，与另一浏览器画面对齐 |
 | 🎬 音画一起延迟 | 在扩展播放页观看延后的声音与画面，支持全屏 |
-| ✂️ 播放器区域裁剪 | 自动识别播放器，也可点选网页组件或手动框选区域 |
+| ✂️ 音画采集范围 | 自动识别播放器、点选网页组件、手动框选或采集整个标签页 |
 | ⏱️ 最长 150 秒延迟 | 默认量程为 0～60 秒，切换「长延迟」可调至 150 秒，也可点击秒数直接输入 |
 | 🔊 调节时保持正常音调 | 增加延迟暂停输出并倒计时恢复；减少延迟跳过已有缓冲 |
 | 🖥️ 四档目标画质 | 720p/30、720p/60、1080p/30、1080p/60 |
@@ -111,6 +111,8 @@ Chrome：B 站中文解说 → 缓冲 30 秒 ────→ 你听到的解说
 4. 用播放页底栏的按钮微调延迟，点中间的秒数可拖动滑条或切换画质。全屏时，点右下角的秒数展开控件。
 
 **关闭控制面板会继续运行。关闭或刷新延迟播放页会结束本次音画采集。** 切换画质后，已有缓冲会接着播放。切换模式或采集范围需先停止。
+
+<a id="capture-region"></a>
 
 ### 选择采集范围
 
