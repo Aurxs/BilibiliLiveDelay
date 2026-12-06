@@ -9,7 +9,7 @@ const event = () => {
 const turn = () => new Promise(resolve => setImmediate(resolve));
 async function settle() { for (let i = 0; i < 8; i++) await turn(); }
 
-async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = {}) {
+async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady = async () => {}, onCapture = () => {} } = {}) {
   const local = { delay: 30 }, session = {};
   let offscreen = false, engine = idleState(), captures = 0, starts = 0, closes = 0;
   let captureStatus = "active";
@@ -33,7 +33,19 @@ async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = 
       sendMessage: async message => {
         if (message.target === "control") return;
         if (!offscreen) throw new Error("No document");
-        if (message.type === "START") { starts++; await beforeStart(); engine = { ...idleState(message.data.delay), ...message.data, active: true, phase: "running" }; }
+        if (message.type === "START") {
+          starts++;
+          const data = message.data;
+          await beforeCaptureReady();
+          let viewerTabId = null;
+          if (data.mode === "av") {
+            const opened = await workerMessage("OPEN_STARTING_VIEWER", { sessionId: data.sessionId }, { url: api.runtime.getURL("offscreen.html") });
+            if (!opened?.ok) return { ok: false, error: opened?.error };
+            viewerTabId = opened.state.viewerTabId;
+            await beforeViewerReady();
+          }
+          engine = { ...idleState(data.delay), ...data, viewerTabId, active: true, phase: "running" };
+        }
         if (message.type === "STOP") engine = idleState(engine.delay);
         if (message.type === "INTERRUPT") engine = { ...engine, active: false, phase: "interrupted", error: message.reason };
         if (message.type === "DELAY") engine.delay = message.delay;
@@ -67,14 +79,14 @@ async function fixture({ beforeStart = async () => {}, onCapture = () => {} } = 
   globalThis.chrome = api;
   const load = () => import(`../service-worker.js?instance=${crypto.randomUUID()}`);
   await load();
-  async function message(type, data = {}, sender = { url: api.runtime.getURL("control.html") }) {
+  async function workerMessage(type, data = {}, sender = { url: api.runtime.getURL("control.html") }) {
     return new Promise(resolve => {
       const fn = api.runtime.onMessage.listeners.at(-1);
       const handled = fn({ channel: CHANNEL, target: "worker", type, ...data }, { id: "test-id", ...sender }, resolve);
       if (!handled) resolve(undefined);
     });
   }
-  return { api, local, session, tab, viewers, removed, injections, load, message, captures: () => captures, starts: () => starts, closes: () => closes, setCaptureStatus: value => { captureStatus = value; } };
+  return { api, local, session, tab, viewers, removed, injections, load, message: workerMessage, captures: () => captures, starts: () => starts, closes: () => closes, setCaptureStatus: value => { captureStatus = value; } };
 }
 
 test("popup starts its pinned tab; duplicate Start and worker restart keep the same capture", async () => {
@@ -109,23 +121,32 @@ test("A/V mode creates one viewer, survives worker restart, and closing viewer r
   assert.equal(f.closes(), 1);
 });
 
-test("A/V viewer becomes visible after capture authorization but before waiting for media readiness", async () => {
-  let release, entered;
-  const ready = new Promise(resolve => { release = resolve; });
-  const starting = new Promise(resolve => { entered = resolve; });
+test("A/V creates the foreground viewer after acquisition and before waiting for player readiness", async () => {
+  let signalCapture, resolveCapture, signalViewer, resolveViewer;
+  const acquiring = new Promise(resolve => { signalCapture = resolve; });
+  const captureReady = new Promise(resolve => { resolveCapture = resolve; });
+  const opening = new Promise(resolve => { signalViewer = resolve; });
+  const viewerReady = new Promise(resolve => { resolveViewer = resolve; });
+  let viewersAtAuthorization;
   const f = await fixture({
-    onCapture: viewers => assert.equal(viewers.get(9).active, false),
-    beforeStart: async () => { entered(); await ready; },
+    onCapture: viewers => { viewersAtAuthorization = viewers.size; },
+    beforeCaptureReady: async () => { signalCapture(); await captureReady; },
+    beforeViewerReady: async () => { signalViewer(); await viewerReady; },
   });
   const pending = f.message("START", { tabId: 8, mode: "av" });
   try {
-    await starting;
-    await settle();
-    // A never-visible Chrome tab can defer media loading. START cannot finish
-    // until its consumer opens MediaSource, so visibility must not await START.
-    assert.equal(f.viewers.get(9).active, true);
+    await acquiring;
+    assert.equal(viewersAtAuthorization, 0);
+    assert.equal(f.viewers.size, 0);
+    resolveCapture();
+    await Promise.race([opening, pending.then(() => assert.fail("START returned before the viewer was ready"))]);
+    const viewer = f.viewers.get(9);
+    assert.equal(viewer.active, true);
+    assert.equal(viewer.windowId, f.tab.windowId);
+    assert.equal(f.viewers.size, 1);
   } finally {
-    release();
+    resolveCapture();
+    resolveViewer();
     await pending;
     await f.message("STOP");
   }

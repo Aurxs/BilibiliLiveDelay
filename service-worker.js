@@ -7,6 +7,7 @@ const OFFSCREEN_URL = chrome.runtime.getURL("offscreen.html");
 const CONTROL_URL = chrome.runtime.getURL("control.html");
 const CROP_URL = chrome.runtime.getURL("crop.html");
 let operations = Promise.resolve();
+let startingAV = null;
 
 // Serialize mutations; repeated action clicks cannot create parallel audio paths.
 function enqueue(operation) {
@@ -113,6 +114,27 @@ async function closeViewer(state) {
   } catch { /* already closed */ }
 }
 
+async function createPlaybackTab(startup) {
+  const { state, windowId, muted } = startup;
+  const url = chrome.runtime.getURL(`viewer.html#${state.sessionId}`);
+  const viewer = await chrome.tabs.create({ url, windowId, active: true })
+    .catch(rethrowAt("[SW-025] 无法创建延迟播放标签页。"));
+  state.viewerTabId = viewer.id;
+  if (startingAV !== startup) {
+    await closeViewer(state);
+    throw new Error("[SW-031] 采集启动已结束，已关闭延迟播放页。");
+  }
+  // Apply site/tab mute before the engine sends media to the new player.
+  if (muted) await chrome.tabs.update(viewer.id, { muted: true });
+  return { viewerTabId: viewer.id };
+}
+
+async function openStartingViewer(sessionId) {
+  const startup = startingAV;
+  if (!startup || startup.state.sessionId !== sessionId) throw new Error("[SW-032] 此次音画采集启动已结束，请回到直播页重试。");
+  return startup.opening ??= createPlaybackTab(startup);
+}
+
 async function start(tab, requestedMode) {
   const current = await readState();
   if (current.active) return current;
@@ -141,31 +163,16 @@ async function start(tab, requestedMode) {
     // Drain any previous terminal cleanup before obtaining a fresh short-lived
     // stream ID; never race a new capture against a closing native encoder.
     await engineMessage("CLEANUP", {}, 7000);
-    if (mode === "av") {
-      // Create the consumer before issuing a short-lived capture ID. Keeping it
-      // inactive preserves the source tab's capture authorization and focus.
-      const viewer = await chrome.tabs.create({ url: chrome.runtime.getURL(`viewer.html#${starting.sessionId}`), active: false })
-        .catch(rethrowAt("[SW-025] 无法创建延迟播放标签页。"));
-      starting.viewerTabId = viewer.id;
-      // Honor an explicit Chrome tab/site mute before any delayed output can
-      // start. This changes only our output tab, never the website's player.
-      if (tab.mutedInfo?.muted) await chrome.tabs.update(viewer.id, { muted: true });
-      await remember(starting);
-    }
-    // Official Chrome 116+ pattern: create consumer first, then obtain a fresh,
-    // single-use ID in the worker. Never persist it or set consumerTabId.
+    // The offscreen document consumes the single-use ID immediately while the
+    // source tab is still selected. It requests the foreground viewer once it
+    // has the stream, before the engine begins waiting for MediaSource.
     const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: target.id })
       .catch(rethrowAt("[SW-026] 无法取得采集授权，请回到直播页点击扩展图标。"));
-    const pending = engineMessage("START", { data: {
+    if (mode === "av") startingAV = { state: starting, windowId: tab.windowId, muted: tab.mutedInfo?.muted };
+    const result = await engineMessage("START", { data: {
       streamId, tabId: target.id, tabTitle: target.title,
-      sessionId: starting.sessionId, delay, mode, viewerTabId: starting.viewerTabId, ...options, geometry,
-    } }, 25000);
-    // A never-visible background tab may defer media loading/sourceopen. Make
-    // the consumer visible after issuing the capture ID, BEFORE awaiting READY;
-    // waiting for START first creates a cycle and its initialization times out.
-    // Promise.all also observes both failures if activation or capture fails.
-    const [result] = await Promise.all([pending, mode === "av"
-      ? chrome.tabs.update(starting.viewerTabId, { active: true }).catch(rethrowAt("[SW-027] 无法激活延迟播放标签页。")) : Promise.resolve()]);
+      sessionId: starting.sessionId, delay, mode, ...options, geometry,
+    } }, 25000).finally(() => { startingAV = null; });
     if (!result.active) { await removeLocator(starting); await closeViewer(starting); await closeOffscreen(); }
     return remember(result);
   } catch (error) {
@@ -260,7 +267,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const fromControl = sender.url === CONTROL_URL;
   const fromCrop = sender.url === CROP_URL || sender.url?.startsWith(`${CROP_URL}#`);
   let operation;
-  if (message.type === "ENGINE_CHANGED" && fromOffscreen) {
+  if (message.type === "OPEN_STARTING_VIEWER" && fromOffscreen) {
+    // START already holds the command queue and is waiting for this reply.
+    operation = openStartingViewer(message.sessionId);
+  } else if (message.type === "ENGINE_CHANGED" && fromOffscreen) {
     operation = enqueue(async () => {
       if (!(await hasOffscreen())) return;
       const state = await engineMessage("STATE");
@@ -316,7 +326,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       }); break;
       case "OPEN_VIEWER": operation = enqueue(async () => {
         const state = await readState();
-        if (state.active && state.mode === "av") await chrome.tabs.update(state.viewerTabId, { active: true });
+        if (state.active && state.mode === "av" && Number.isInteger(state.viewerTabId)) {
+          await chrome.tabs.update(state.viewerTabId, { active: true })
+            .catch(rethrowAt("[SW-027] 无法激活延迟播放标签页。"));
+        }
         return state;
       }); break;
       case "START": operation = enqueue(async () => {

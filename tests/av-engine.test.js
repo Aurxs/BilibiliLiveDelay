@@ -11,8 +11,11 @@ test('stopping A/V during acquisition releases a late stream without starting an
   };
   try {
     let resolveStream, stopped = 0;
-    const engine = new AVEngine({ mediaDevices: { getUserMedia: () => new Promise(resolve => { resolveStream = resolve; }) } });
-    const pending = engine.start({ streamId: 'fresh', tabId: 8, tabTitle: 'test', sessionId: 'one', delay: 30, viewerTabId: 9, region: 'tab' });
+    const engine = new AVEngine({
+      mediaDevices: { getUserMedia: () => new Promise(resolve => { resolveStream = resolve; }) },
+      openViewer: () => assert.fail('Stopped acquisition must not open a playback tab'),
+    });
+    const pending = engine.start({ streamId: 'fresh', tabId: 8, tabTitle: 'test', sessionId: 'one', delay: 30, region: 'tab' });
     await engine.stop();
     resolveStream({ getTracks: () => [{ stop() { stopped++; } }] });
     await pending;
@@ -20,6 +23,33 @@ test('stopping A/V during acquisition releases a late stream without starting an
     assert.equal(engine.snapshot().active, false);
     assert.equal(engine.session, null);
   } finally { globalThis.BroadcastChannel = originalChannel; }
+});
+
+test('a failure opening the foreground viewer releases the acquired tracks', async t => {
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    postMessage(message) { if (message.type === 'STOP') queueMicrotask(() => this.onmessage({ data: { type: 'RELEASED' } })); }
+    close() {}
+  };
+  t.after(() => { globalThis.BroadcastChannel = original; });
+  let resolveStream, opened = false, stopped = 0;
+  const tracks = Array.from({ length: 2 }, () => ({ stop() { stopped++; } }));
+  const engine = new AVEngine({
+    mediaDevices: { getUserMedia: () => new Promise(resolve => { resolveStream = resolve; }) },
+    openViewer: async sessionId => {
+      assert.equal(sessionId, 'one');
+      opened = true;
+      throw new Error('[SW-025] 无法创建延迟播放标签页。');
+    },
+  });
+  const pending = engine.start({ streamId: 'fresh', sessionId: 'one', delay: 30, region: 'tab' });
+  assert.equal(opened, false);
+  resolveStream({ getTracks: () => tracks, getAudioTracks: () => [tracks[0]], getVideoTracks: () => [tracks[1]] });
+  const state = await pending;
+  assert.ok(opened);
+  assert.equal(stopped, 2);
+  assert.equal(state.active, false);
+  assert.match(state.error, /\[SW-025\]/);
 });
 
 test('Stop waits for cleanup already started by an error or viewer closure', async () => {

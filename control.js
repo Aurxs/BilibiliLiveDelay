@@ -118,7 +118,7 @@ function render(next = state) {
     + `${state.videoBitrate ? ` · 目标编码 ${(state.videoBitrate / 1_000_000).toFixed(0)}Mbps` : ""}`;
   if (state.encodedMbps) $("video-format").textContent += ` · 数据平均 ${state.encodedMbps.toFixed(1)}Mbps`;
   if (state.bufferedSeconds) $("video-format").textContent += ` · 缓冲 ${state.bufferedSeconds.toFixed(1)}秒`;
-  $("open-viewer").hidden = !state.active || !av;
+  $("open-viewer").hidden = !state.active || !av || !Number.isInteger(state.viewerTabId);
   $("long-delay-hint").hidden = !(av && (range === "extended" || currentDelay > STANDARD_MAX_DELAY) && options.quality.startsWith("1080p"));
   for (const button of rangeButtons) button.disabled = busy;
   updateStepButtons(delayRangeMax(range));

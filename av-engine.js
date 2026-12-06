@@ -11,8 +11,9 @@ function applyVideoPreset(track, size, fps) {
 
 // Owns capture/encoding only. The visible extension page is the sole A/V output.
 export class AVEngine {
-  constructor({ mediaDevices, onChange = () => {} }) {
+  constructor({ mediaDevices, openViewer, onChange = () => {} }) {
     this.mediaDevices = mediaDevices;
+    this.openViewer = openViewer;
     this.onChange = onChange;
     this.state = idleState();
     this.session = null;
@@ -26,7 +27,7 @@ export class AVEngine {
       ...(paused ? { phase: "interrupted", notice: "音画模式音频处理暂停，正在恢复。" } : {}),
       pauseRemaining: Math.max(0, (this.state.pauseRemaining || 0) - elapsed) };
   }
-  async start({ streamId, tabId, tabTitle, sessionId, delay, viewerTabId, quality, region, geometry }) {
+  async start({ streamId, tabId, tabTitle, sessionId, delay, quality, region, geometry }) {
     if (this.session) return this.snapshot();
     const session = { stream: null, encoder: null, channel: new BroadcastChannel(AV_CHANNEL(sessionId)),
       context: null, audioSource: null, audioDestination: null, recovering: false,
@@ -38,7 +39,7 @@ export class AVEngine {
     const budget = queueBudget(preset.bitrate);
     session.budget = budget;
     this.state = { ...idleState(normalizeDelay(delay)), ...options, mode: "av", active: true, phase: "capturing",
-      tabId, tabTitle, sessionId, viewerTabId, startedAt: Date.now(), bufferRemaining: delay,
+      tabId, tabTitle, sessionId, viewerTabId: null, startedAt: Date.now(), bufferRemaining: delay,
       actualDelay: null, bufferedSeconds: 0, contextState: "not-used" };
     const config = () => ({ type: "CONFIG", mime: this.state.mime, delay: this.state.delay, tabTitle, quality: this.state.quality,
       region: options.region, width: this.state.width, height: this.state.height, targetFps: this.state.targetFps, maxQueuedBytes: session.budget.playback });
@@ -77,6 +78,9 @@ export class AVEngine {
       if (this.session !== session) { stopTracks(stream); return this.snapshot(); }
       session.stream = stream;
       if (!stream.getAudioTracks().length || !stream.getVideoTracks().length) throw new Error("[AV-003] 采集流缺少音轨或画面，请重新启动。");
+      const viewerTabId = await this.openViewer(sessionId);
+      if (this.session !== session) return this.snapshot();
+      this.state.viewerTabId = viewerTabId;
       let audioTrack = stream.getAudioTracks()[0];
       let { sampleRate, channelCount } = audioTrack.getSettings();
       // Feed supported native formats straight to AAC. Use Web Audio to

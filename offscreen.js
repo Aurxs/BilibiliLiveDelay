@@ -10,7 +10,15 @@ const audioEngine = new AudioEngine({
   createContext: () => new AudioContext({ latencyHint: "playback" }),
   onChange: notify,
 });
-const avEngine = new AVEngine({ mediaDevices: navigator.mediaDevices, onChange: notify });
+const avEngine = new AVEngine({
+  mediaDevices: navigator.mediaDevices,
+  onChange: notify,
+  openViewer: async sessionId => {
+    const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, target: "worker", type: "OPEN_STARTING_VIEWER", sessionId });
+    if (!reply?.ok || !Number.isInteger(reply.state?.viewerTabId)) throw new Error(reply?.error || "[OFF-004] 延迟播放页没有成功打开。");
+    return reply.state.viewerTabId;
+  },
+});
 let engine = audioEngine;
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
