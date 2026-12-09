@@ -95,22 +95,23 @@ async function closeOffscreen() {
   if (await hasOffscreen()) await chrome.offscreen.closeDocument();
 }
 
+async function sessionViewer(state) {
+  if (!Number.isInteger(state?.viewerTabId)) return null;
+  const tab = await chrome.tabs.get(state.viewerTabId).catch(() => null);
+  if (!tab) return null;
+  const documentUrl = chrome.runtime.getURL(`viewer.html#${state.sessionId}`);
+  if (tab.url) return tab.url === documentUrl ? tab : null;
+  // Edge can omit tabs.Tab.url without the broad tabs permission.
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ["TAB"], tabIds: [tab.id], frameIds: [0], documentUrls: [documentUrl],
+  });
+  return contexts.length ? tab : null;
+}
+
 async function closeViewer(state) {
-  if (!Number.isInteger(state?.viewerTabId)) return;
-  // Check identity as well as ID before closing an output tab.
   try {
-    // Edge can omit tabs.Tab.url without the broad tabs permission. The
-    // extension context identifies our own document with the same precision.
-    const tab = await chrome.tabs.get(state.viewerTabId);
-    const documentUrl = chrome.runtime.getURL(`viewer.html#${state.sessionId}`);
-    if (tab.url && tab.url !== documentUrl) return;
-    if (!tab.url) {
-      const contexts = await chrome.runtime.getContexts({
-        contextTypes: ["TAB"], tabIds: [tab.id], frameIds: [0], documentUrls: [documentUrl],
-      });
-      if (!contexts.length) return;
-    }
-    await chrome.tabs.remove(tab.id);
+    const tab = await sessionViewer(state);
+    if (tab) await chrome.tabs.remove(tab.id);
   } catch { /* already closed */ }
 }
 
@@ -242,11 +243,98 @@ async function setDelay(value, sessionId) {
   return remember(next);
 }
 
+async function alignInViewer(tabId) {
+  const current = await readState();
+  if (!current.active || current.mode !== "audio" || !(await hasOffscreen())) {
+    throw new Error("[SW-035] 请先在纯音频模式下开始延迟，再前往音画页对齐。");
+  }
+  if (!Number.isInteger(tabId) || tabId !== current.tabId) {
+    throw new Error("[SW-036] 请先回到源直播标签页打开面板，再点击「去音画延迟页对齐」。");
+  }
+  const tab = await chrome.tabs.get(tabId)
+    .catch(rethrowAt("[SW-037] 源标签页已关闭或无法访问，无法打开音画对齐页。"));
+  const delay = current.delay;
+  const options = await savedVideoOptions();
+  const sessionId = crypto.randomUUID();
+  let region = options.region;
+  let geometry = null;
+  if (region !== "tab") {
+    try {
+      let manual = null;
+      if (region === "manual") {
+        manual = (await chrome.storage.session.get("manualCrop")).manualCrop;
+        if (manual?.tabId !== tab.id || manual.url !== tab.url) manual = null;
+      }
+      const scope = region === "manual" && !manual ? "player" : region;
+      geometry = await locate(tab.id, sessionId, scope, manual);
+      region = scope;
+    } catch {
+      region = "tab";
+      geometry = null;
+    }
+  }
+  const starting = {
+    ...idleState(delay), ...options, region, mode: "av", alignAudio: true,
+    active: true, phase: "capturing", tabId: tab.id, tabTitle: tab.title || current.tabTitle,
+    sessionId, viewerTabId: null,
+  };
+  try {
+    await engineMessage("STOP", {}, 5000);
+    await engineMessage("CLEANUP", {}, 7000);
+    await remember(starting);
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id })
+      .catch(rethrowAt("[SW-038] 无法取得音画采集授权，请回到源直播页重试。"));
+    startingAV = { state: starting, windowId: tab.windowId, muted: tab.mutedInfo?.muted };
+    const result = await engineMessage("START", { data: {
+      streamId, tabId: tab.id, tabTitle: starting.tabTitle,
+      sessionId, delay, mode: "av", alignAudio: true, ...options, region, geometry,
+    } }, 25000).finally(() => { startingAV = null; });
+    if (!result.active) { await removeLocator(starting); await closeViewer(starting); await closeOffscreen(); }
+    return remember(result);
+  } catch (error) {
+    await removeLocator(starting);
+    await closeViewer(starting);
+    await closeOffscreen();
+    return remember({ ...starting, active: false, phase: "error", error: errorText(error, "[SW-039] 无法打开音画对齐页，请回到直播页重试。") });
+  }
+}
+
+async function switchToAudio(sessionId) {
+  const current = await readState();
+  if (!current.active || current.mode !== "av" || !current.alignAudio || !(await hasOffscreen())) {
+    throw new Error("[SW-033] 当前未在音画对齐模式运行，无法切回纯音频。");
+  }
+  if (sessionId && current.sessionId !== sessionId) {
+    throw new Error("[SW-034] 此播放页的采集已结束。");
+  }
+  const viewer = await sessionViewer(current);
+  const muteViewer = viewer && !viewer.mutedInfo?.muted;
+  if (muteViewer) {
+    // Browser-level muting also covers a viewer that cannot process STOP yet.
+    await chrome.tabs.update(viewer.id, { muted: true })
+      .catch(rethrowAt("[SW-040] 无法静音延迟播放页，请重试切回纯音频。"));
+  }
+  let next;
+  try {
+    next = await engineMessage("SWITCH_TO_AUDIO", { sessionId: current.sessionId }, 10000);
+  } catch (error) {
+    if (muteViewer && await sessionViewer(current).catch(() => null)) {
+      await chrome.tabs.update(viewer.id, { muted: false }).catch(() => {});
+    }
+    throw error;
+  }
+  await removeLocator(current);
+  await closeViewer(current);
+  await chrome.storage.local.set({ mode: "audio", delay: next.delay });
+  return remember(next);
+}
+
 async function viewerCommand(message, tabId) {
   const state = await readState();
   if (!state.active || state.mode !== "av" || state.viewerTabId !== tabId || state.sessionId !== message.sessionId) {
     throw new Error("[SW-012] 此播放页的采集已结束。");
   }
+  if (message.type === "SWITCH_TO_AUDIO") return switchToAudio(state.sessionId);
   if (message.type === "DELAY") {
     if (message.step === undefined) return setDelay(message.delay, state.sessionId);
     if (![-0.5, -0.1, 0.1, 0.5].includes(message.step)) throw new Error("[SW-013] 无效的微调步进。");
@@ -291,13 +379,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     });
   } else if (fromCrop && ["CROP_DATA", "CROP_SAVE"].includes(message.type)) {
     operation = enqueue(() => cropPicker(message));
-  } else if (["DELAY", "QUALITY"].includes(message.type) && Number.isInteger(sender.tab?.id)
+  } else if (["DELAY", "QUALITY", "SWITCH_TO_AUDIO"].includes(message.type) && Number.isInteger(sender.tab?.id)
       && message.sessionId && sender.url === chrome.runtime.getURL(`viewer.html#${message.sessionId}`)) {
     operation = enqueue(() => viewerCommand(message, sender.tab.id));
   } else if (fromControl) {
     switch (message.type) {
       case "STATE": operation = readState(); break; // Do not block the UI behind a pending capture.
       case "STOP": operation = enqueue(stop); break;
+      case "ALIGN_IN_VIEWER": operation = enqueue(() => alignInViewer(message.tabId)); break;
+      case "SWITCH_TO_AUDIO": operation = enqueue(() => switchToAudio()); break;
       case "DELAY": operation = enqueue(() => setDelay(message.delay)); break;
       case "VIDEO_OPTIONS": operation = enqueue(async () => {
         const state = await readState();

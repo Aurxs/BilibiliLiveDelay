@@ -1,6 +1,7 @@
 import { AV_CHANNEL, idleState, normalizeDelay, captureError, errorText, withTimeout } from "./shared.js";
 import { VIDEO_PRESETS, videoOptions, captureSize, queueBudget, encoderConfig, videoMime } from "./video-options.js";
 import { AVEncoder } from "./av-encoder.js";
+import { DelayGraph } from "./audio-graph.js";
 
 const stopTracks = stream => stream.getTracks().forEach(track => track.stop());
 const maxPresetFps = Math.max(...Object.values(VIDEO_PRESETS).map(preset => preset.fps));
@@ -11,9 +12,10 @@ function applyVideoPreset(track, size, fps) {
 
 // Owns capture/encoding only. The visible extension page is the sole A/V output.
 export class AVEngine {
-  constructor({ mediaDevices, openViewer, onChange = () => {} }) {
+  constructor({ mediaDevices, openViewer, createContext = null, onChange = () => {} }) {
     this.mediaDevices = mediaDevices;
     this.openViewer = openViewer;
+    this.createContext = createContext;
     this.onChange = onChange;
     this.state = idleState();
     this.session = null;
@@ -27,10 +29,10 @@ export class AVEngine {
       ...(paused ? { phase: "interrupted", notice: "音画模式音频处理暂停，正在恢复。" } : {}),
       pauseRemaining: Math.max(0, (this.state.pauseRemaining || 0) - elapsed) };
   }
-  async start({ streamId, tabId, tabTitle, sessionId, delay, quality, region, geometry }) {
+  async start({ streamId, tabId, tabTitle, sessionId, delay, quality, region, geometry, alignAudio = false }) {
     if (this.session) return this.snapshot();
     const session = { stream: null, encoder: null, channel: new BroadcastChannel(AV_CHANNEL(sessionId)),
-      context: null, audioSource: null, audioDestination: null, recovering: false,
+      context: null, audioSource: null, audioDestination: null, shadowContext: null, shadowGraph: null, recovering: false,
       timer: null, reportedAt: performance.now(), lastHeartbeat: performance.now(), sequence: 0,
       unacknowledged: new Map(), inFlightBytes: 0, listeners: [] };
     this.session = session;
@@ -38,11 +40,11 @@ export class AVEngine {
     const preset = VIDEO_PRESETS[options.quality];
     const budget = queueBudget(preset.bitrate);
     session.budget = budget;
-    this.state = { ...idleState(normalizeDelay(delay)), ...options, mode: "av", active: true, phase: "capturing",
+    this.state = { ...idleState(normalizeDelay(delay)), ...options, mode: "av", alignAudio: Boolean(alignAudio), active: true, phase: "capturing",
       tabId, tabTitle, sessionId, viewerTabId: null, startedAt: Date.now(), bufferRemaining: delay,
       actualDelay: null, bufferedSeconds: 0, contextState: "not-used" };
     const config = () => ({ type: "CONFIG", mime: this.state.mime, delay: this.state.delay, tabTitle, quality: this.state.quality,
-      region: options.region, width: this.state.width, height: this.state.height, targetFps: this.state.targetFps, maxQueuedBytes: session.budget.playback });
+      region: options.region, alignAudio: this.state.alignAudio, width: this.state.width, height: this.state.height, targetFps: this.state.targetFps, maxQueuedBytes: session.budget.playback });
     this.emit();
     let ready;
     const consumerReady = new Promise(resolve => { ready = resolve; });
@@ -57,9 +59,9 @@ export class AVEngine {
       if (data.type === "READY") { session.lastHeartbeat = performance.now(); ready(); }
       if (data.type === "STATUS") {
         session.lastHeartbeat = session.reportedAt = performance.now();
-        const { phase, bufferRemaining, pauseRemaining, actualDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight } = data;
+        const { phase, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight } = data;
         const changed = phase !== this.state.phase || blocked !== this.state.blocked;
-        Object.assign(this.state, { phase, bufferRemaining, pauseRemaining, actualDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight });
+        Object.assign(this.state, { phase, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight });
         if (changed) this.emit(); // Status transitions only; no worker heartbeat.
       }
       if (data.type === "ERROR") void this.fail(session, "error", data.error);
@@ -98,6 +100,31 @@ export class AVEngine {
         channelCount = 2;
       }
       this.state.sampleRate = sampleRate;
+      if (this.state.alignAudio && this.createContext) {
+        try {
+          const shadowContext = this.createContext();
+          session.shadowContext = shadowContext;
+          await withTimeout(shadowContext.resume(), 4000);
+          if (this.session !== session) return this.snapshot();
+          if (shadowContext.state === "running") {
+            const shadowStream = globalThis.MediaStream ? new MediaStream(stream.getAudioTracks()) : stream;
+            session.shadowGraph = new DelayGraph(
+              shadowContext,
+              shadowContext.createMediaStreamSource(shadowStream),
+              this.state.delay,
+              shadowContext.destination,
+              { muted: true },
+            );
+          } else {
+            await withTimeout(shadowContext.close(), 2000).catch(() => {});
+            session.shadowContext = null;
+          }
+        } catch {
+          if (session.shadowContext) await withTimeout(session.shadowContext.close(), 2000).catch(() => {});
+          session.shadowContext = null;
+          session.shadowGraph = null;
+        }
+      }
       const videoTrack = stream.getVideoTracks()[0];
       // Reserve the capture source's frame-rate ceiling once. The current
       // track constraint controls delivery and can be raised without recapture.
@@ -150,6 +177,7 @@ export class AVEngine {
   }
   setDelay(value) {
     this.state.delay = normalizeDelay(value);
+    this.session?.shadowGraph?.setDelay(this.state.delay);
     this.session?.channel.postMessage({ type: "DELAY", delay: this.state.delay });
     this.emit();
     return this.snapshot();
@@ -185,6 +213,42 @@ export class AVEngine {
     }
     return this.snapshot();
   }
+  async handoffToAudio() {
+    const session = this.session;
+    if (!session?.stream || !this.state.alignAudio) throw new Error("[AV-022] 当前没有可切回纯音频的音画会话。");
+    const audioTracks = session.stream.getAudioTracks();
+    if (!audioTracks.length || audioTracks.some(track => track.readyState === "ended")) {
+      throw new Error("[AV-023] 采集音轨已结束，无法切回纯音频，请重新启动。");
+    }
+    const { tabId, tabTitle, sessionId, delay } = this.state;
+    this.session = null;
+    clearInterval(session.timer);
+    session.listeners.forEach(remove => remove());
+    const encoderStopped = session.encoder?.close();
+    // The worker has muted the viewer. Its cleanup can proceed independently.
+    session.channel.postMessage({ type: "STOP", handoff: true });
+    session.channel.close();
+    session.audioSource?.disconnect();
+    session.audioDestination?.stream.getTracks().forEach(track => track.stop());
+    // Chrome can end the entire tab capture when the original video track stops.
+    // Disable it after closing the encoder and let AudioEngine release both tracks.
+    session.stream.getVideoTracks().forEach(track => { track.enabled = false; });
+    await withTimeout(encoderStopped, 2000).catch(() => {});
+    if (session.context) await withTimeout(session.context.close(), 2000).catch(() => {});
+    const handoff = {
+      stream: session.stream,
+      context: session.shadowContext,
+      graph: session.shadowGraph,
+      tabId,
+      tabTitle,
+      sessionId,
+      delay,
+    };
+    session.shadowContext = null;
+    session.shadowGraph = null;
+    this.state = { ...idleState(delay), mode: "av", tabId, tabTitle };
+    return handoff;
+  }
   async release(session) {
     if (!session) return;
     clearInterval(session.timer);
@@ -194,6 +258,10 @@ export class AVEngine {
     const released = new Promise(resolve => { session.released = resolve; });
     session.channel.postMessage({ type: "STOP" });
     await withTimeout(released, 1000).catch(() => {});
+    try { session.shadowGraph?.disconnect(); } catch { /* context may already be closed */ }
+    if (session.shadowContext && session.shadowContext.state !== "closed") {
+      await withTimeout(session.shadowContext.close(), 2000).catch(() => {});
+    }
     session.audioSource?.disconnect();
     session.audioDestination?.stream.getTracks().forEach(track => track.stop());
     if (session.stream) stopTracks(session.stream);

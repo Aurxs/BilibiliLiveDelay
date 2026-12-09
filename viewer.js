@@ -154,6 +154,11 @@ $("quality").addEventListener("change", async event => {
   $("quality").disabled = false;
   if (!changed) $("quality").value = format.quality;
 });
+$("switch-audio").addEventListener("click", async () => {
+  $("switch-audio").disabled = true;
+  const switched = await send("SWITCH_TO_AUDIO");
+  if (!switched) $("switch-audio").disabled = false;
+});
 
 channel.onmessage = async ({ data }) => {
   if (ended) return;
@@ -165,6 +170,7 @@ channel.onmessage = async ({ data }) => {
     try {
       showQuality(data.quality);
       showDelay(data.delay);
+      $("align-action-row").hidden = !data.alignAudio;
       await playback.configure(data.mime, data.delay);
       if (playback.closed) return;
       $("quick-controls").hidden = false;
@@ -192,7 +198,7 @@ channel.onmessage = async ({ data }) => {
     channel.postMessage({ type: "RELEASED" });
     $("overlay").hidden = false;
     $("play").hidden = true;
-    $("status").textContent = "已停止音画延迟，网页恢复原声。";
+    $("status").textContent = data.handoff ? "正在切回纯音频…" : "已停止音画延迟，网页恢复原声。";
   }
 };
 const hello = setInterval(() => channel.postMessage({ type: "HELLO" }), 500);

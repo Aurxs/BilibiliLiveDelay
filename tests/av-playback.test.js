@@ -4,7 +4,7 @@ import { AVPlayback, RETAIN_SECONDS, SAFETY_BUFFER } from '../av-playback.js';
 
 function fixture() {
   let head = 40, start = 0, removed;
-  const video = { currentTime: 9.25, readyState: 4, paused: false,
+  const video = { currentTime: 10, readyState: 4, paused: false,
     addEventListener() {}, removeEventListener() {}, pause() { this.paused = true; },
     async play() { this.paused = false; }, removeAttribute() {}, load() {} };
   let status, error;
@@ -86,7 +86,7 @@ test('A/V increase holds both tracks; further changes recalculate remaining wait
   const f = fixture();
   f.player.setDelay(35);
   assert.equal(f.video.paused, true);
-  assert.equal(f.video.currentTime, 9.25);
+  assert.equal(f.video.currentTime, 10);
   assert.equal(f.status().pauseRemaining, 5);
   f.head(42); f.player.tick();
   assert.equal(f.status().pauseRemaining, 3);
@@ -96,7 +96,7 @@ test('A/V increase holds both tracks; further changes recalculate remaining wait
   await Promise.resolve();
   assert.equal(f.video.paused, false);
   assert.equal(f.status().pauseRemaining, 0);
-  assert.equal(f.video.currentTime, 9.25);
+  assert.equal(f.video.currentTime, 10);
   f.player.close();
 });
 
@@ -107,7 +107,32 @@ test('A/V decrease cancels wait and seeks only the extension output, including z
   assert.equal(f.video.currentTime, 42 - 30 - SAFETY_BUFFER);
   assert.equal(f.player.adjusting, false);
   f.player.setDelay(0);
-  assert.equal(f.video.currentTime, 42 - SAFETY_BUFFER);
+  assert.equal(f.video.currentTime, 42 - 0.04);
+  f.player.close();
+});
+
+test('low delays at or below 0.5s linearly tighten MSE margins while executing exact target delay', () => {
+  const f = fixture();
+  let now = 40;
+  f.player.origin = 0;
+  f.player.liveTime = () => now;
+  f.head(39.9);
+  f.player.setDelay(0.6);
+  assert.equal(f.player.seekMargin(), 0.15);
+  assert.equal(f.player.resumeMargin(), 0.25);
+  assert.equal(f.video.currentTime, 39.4);
+  f.player.setDelay(0.5);
+  assert.equal(f.player.seekMargin(), 0.15);
+  assert.equal(f.player.resumeMargin(), 0.25);
+  assert.equal(f.video.currentTime, 39.5);
+  f.player.setDelay(0.2);
+  assert.ok(Math.abs(f.player.seekMargin() - 0.084) < 1e-9);
+  assert.ok(Math.abs(f.player.resumeMargin() - 0.13) < 1e-9);
+  assert.equal(f.video.currentTime, 39.8);
+  f.player.setDelay(0);
+  assert.equal(f.player.seekMargin(), 0.04);
+  assert.equal(f.player.resumeMargin(), 0.05);
+  assert.equal(f.video.currentTime, 39.9 - 0.04);
   f.player.close();
 });
 
@@ -126,7 +151,7 @@ test('a tenth-second increase resumes from the deadline between playback ticks',
   now += 0.1;
   resume();
   assert.equal(f.video.paused, false);
-  assert.equal(f.video.currentTime, 9.25);
+  assert.equal(f.video.currentTime, 10);
   f.player.close();
 });
 
@@ -157,7 +182,7 @@ test('a new MIME is applied in append order while buffered video keeps playing',
   for (let i = 0; i < 3; i++) { buffer.updating = false; player.pump(); }
   assert.deepEqual(calls, [1, 'new', 2, 3]);
   assert.equal(video.paused, false);
-  assert.equal(video.currentTime, 9.25);
+  assert.equal(video.currentTime, 10);
   player.close();
 });
 
@@ -165,13 +190,13 @@ test('adjustments use the live clock even when encoded chunks arrive late', () =
   const f = fixture();
   let time = 41;
   f.player.liveTime = () => time;
-  f.video.currentTime = 10.25;
+  f.video.currentTime = 11;
   f.player.setDelay(35);
   assert.equal(f.status().pauseRemaining, 5);
   time += 2; f.player.tick(); // No new encoded chunk arrived.
   assert.equal(f.status().pauseRemaining, 3);
   f.player.setDelay(30);
-  assert.equal(f.video.currentTime, 12.25);
+  assert.equal(f.video.currentTime, 13);
   f.player.close();
 });
 

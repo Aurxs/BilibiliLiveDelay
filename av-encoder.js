@@ -3,6 +3,8 @@ import { errorText, rethrowAt } from "./shared.js";
 import { measureAacPriming } from "./aac-priming.js";
 import { cropPixels, outputSize, encoderConfig, videoMime } from "./video-options.js";
 
+export const FRAGMENT_DURATION = VIDEO_RATE / 8;
+
 // Audio samples are the master clock. Anchor each processor's possibly
 // unrelated timestamp origin once. Map video capture times to the audio sample
 // clock as it advances, including small differences in device clock rates.
@@ -172,7 +174,7 @@ export class AVEncoder {
     if (!this.descriptions.audio) return;
     // Keep the first frame of the next fragment for the exact duration of the
     // last video frame. A fragment may start with a delta frame within a GOP.
-    const split = video.findIndex((s, i) => i > 0 && (s.format || s.time - video[0].time >= VIDEO_RATE / 4));
+    const split = video.findIndex((s, i) => i > 0 && (s.format || s.time - video[0].time >= FRAGMENT_DURATION));
     if (split < 1 || !audio.length) return;
     const boundary = video[split].time * this.rate / VIDEO_RATE;
     const cut = audio.findIndex(s => s.time >= boundary);

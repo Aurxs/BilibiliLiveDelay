@@ -9,7 +9,8 @@ const event = () => {
 const turn = () => new Promise(resolve => setImmediate(resolve));
 async function settle() { for (let i = 0; i < 8; i++) await turn(); }
 
-async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady = async () => {}, onCapture = () => {} } = {}) {
+async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady = async () => {},
+  onCapture = () => {}, onEngineMessage = () => {} } = {}) {
   const local = { delay: 30 }, session = {};
   let offscreen = false, engine = idleState(), captures = 0, starts = 0, closes = 0;
   let captureStatus = "active";
@@ -33,6 +34,7 @@ async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady 
       sendMessage: async message => {
         if (message.target === "control") return;
         if (!offscreen) throw new Error("No document");
+        onEngineMessage(message, viewers);
         if (message.type === "START") {
           starts++;
           const data = message.data;
@@ -47,6 +49,9 @@ async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady 
           engine = { ...idleState(data.delay), ...data, viewerTabId, active: true, phase: "running" };
         }
         if (message.type === "STOP") engine = idleState(engine.delay);
+        if (message.type === "SWITCH_TO_AUDIO") {
+          engine = { ...engine, mode: "audio", viewerTabId: null, notice: "已切回纯音频模式。" };
+        }
         if (message.type === "INTERRUPT") engine = { ...engine, active: false, phase: "interrupted", error: message.reason };
         if (message.type === "DELAY") engine.delay = message.delay;
         if (message.type === "QUALITY") engine.quality = message.quality;
@@ -71,7 +76,11 @@ async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady 
     tabs: { get: async id => { if (viewers.has(id)) return viewers.get(id); assert.equal(id, tab.id); return tab; },
       query: async () => [tab],
       create: async options => { const viewer = { id: 9, ...options }; viewers.set(9, viewer); return viewer; },
-      update: async (id, options) => Object.assign(id === tab.id ? tab : viewers.get(id), options),
+      update: async (id, options) => {
+        const target = id === tab.id ? tab : viewers.get(id);
+        if ("muted" in options) target.mutedInfo = { muted: options.muted };
+        return Object.assign(target, options);
+      },
       captureVisibleTab: async () => "data:image/jpeg;base64,test",
       remove: async id => { removed.push(id); viewers.delete(id); }, onRemoved: event() },
     windows: { create: async () => { throw new Error("Must not create a standalone window"); } },
@@ -252,4 +261,78 @@ test("element picker prepares a region without starting capture or opening a vie
   assert.equal(f.captures(), 1);
   assert.equal((await pick()).ok, false);
   await f.message("STOP");
+});
+
+test("audio mode can open A/V alignment viewer and switch back seamlessly while regular A/V mode stays untouched", async () => {
+  const f = await fixture();
+  const started = await f.message("START", { tabId: 8, mode: "audio" });
+  assert.equal(started.state.mode, "audio");
+  // Must be opened on the source tab to authorize video capture.
+  const wrongTab = await f.message("ALIGN_IN_VIEWER", { tabId: 99 });
+  assert.equal(wrongTab.ok, false);
+  assert.match(wrongTab.error, /\[SW-036\]/);
+  const aligned = await f.message("ALIGN_IN_VIEWER", { tabId: 8 });
+  assert.equal(aligned.ok, true);
+  assert.equal(aligned.state.mode, "av");
+  assert.equal(aligned.state.alignAudio, true);
+  assert.equal(f.local.mode, "audio");
+  assert.equal(f.viewers.size, 1);
+  const viewerSender = { url: f.viewers.get(9).url, tab: { id: 9 } };
+  const switched = await f.message("SWITCH_TO_AUDIO", { sessionId: aligned.state.sessionId }, viewerSender);
+  assert.equal(switched.ok, true);
+  assert.equal(switched.state.active, true);
+  assert.equal(switched.state.mode, "audio");
+  assert.equal(f.local.mode, "audio");
+  assert.deepEqual(f.removed, [9]);
+  assert.equal(f.injections.at(-1).name, "releaseLocator");
+  // Closing the viewer tab must not interrupt the newly switched audio session.
+  f.api.tabs.onRemoved.listeners.at(-1)(9);
+  await settle();
+  const afterClose = await f.message("STATE");
+  assert.equal(afterClose.state.active, true);
+  assert.equal(afterClose.state.mode, "audio");
+  assert.equal(f.closes(), 0);
+  await f.message("STOP");
+  assert.equal(f.closes(), 1);
+  // Regular A/V mode rejects SWITCH_TO_AUDIO.
+  const regularAv = await f.message("START", { tabId: 8, mode: "av" });
+  assert.equal(regularAv.state.mode, "av");
+  assert.ok(!regularAv.state.alignAudio);
+  const rejected = await f.message("SWITCH_TO_AUDIO");
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /\[SW-033\]/);
+  await f.message("STOP");
+});
+
+test("switching to audio mutes the session viewer first and restores it if handoff fails", async () => {
+  let attempts = 0;
+  const f = await fixture({ onEngineMessage: (message, viewers) => {
+    if (message.type !== "SWITCH_TO_AUDIO") return;
+    assert.equal(viewers.get(9).mutedInfo.muted, true);
+    if (++attempts === 1) throw new Error("Handoff rejected");
+  } });
+  await f.message("START", { tabId: 8, mode: "audio" });
+  await f.message("ALIGN_IN_VIEWER", { tabId: 8 });
+  assert.match((await f.message("SWITCH_TO_AUDIO")).error, /Handoff rejected/);
+  assert.equal(f.viewers.get(9).mutedInfo.muted, false);
+  assert.equal(f.tab.mutedInfo, undefined);
+  assert.equal((await f.message("STATE")).state.mode, "av");
+  assert.equal((await f.message("SWITCH_TO_AUDIO")).state.mode, "audio");
+  assert.deepEqual(f.removed, [9]);
+  await f.message("STOP");
+});
+
+test("alignment releases the new locator if stopping the previous audio session fails", async () => {
+  const f = await fixture({ onEngineMessage: message => {
+    if (message.type === "STOP") throw new Error("Audio engine disconnected");
+  } });
+  await f.message("START", { tabId: 8, mode: "audio" });
+  const alignment = await f.message("ALIGN_IN_VIEWER", { tabId: 8 });
+  assert.equal(alignment.state.active, false);
+  assert.match(alignment.state.error, /Audio engine disconnected/);
+  const [locator, cleanup] = f.injections;
+  assert.equal(locator.name, "locatePlayer");
+  assert.deepEqual(cleanup, { name: "releaseLocator", args: [locator.args[0]] });
+  assert.equal(f.closes(), 1);
+  assert.equal(f.captures(), 1);
 });

@@ -118,6 +118,10 @@ function render(next = state) {
     + `${state.videoBitrate ? ` · 目标编码 ${(state.videoBitrate / 1_000_000).toFixed(0)}Mbps` : ""}`;
   if (state.encodedMbps) $("video-format").textContent += ` · 数据平均 ${state.encodedMbps.toFixed(1)}Mbps`;
   if (state.bufferedSeconds) $("video-format").textContent += ` · 缓冲 ${state.bufferedSeconds.toFixed(1)}秒`;
+  $("align-in-viewer").hidden = !state.active || av;
+  $("align-in-viewer").disabled = busy || selectingTab;
+  $("switch-audio").hidden = !state.active || !av || !state.alignAudio;
+  $("switch-audio").disabled = busy;
   $("open-viewer").hidden = !state.active || !av || !Number.isInteger(state.viewerTabId);
   $("long-delay-hint").hidden = !(av && (range === "extended" || currentDelay > STANDARD_MAX_DELAY) && options.quality.startsWith("1080p"));
   for (const button of rangeButtons) button.disabled = busy;
@@ -163,7 +167,7 @@ async function command(type) {
   try {
     // Commit the last slider edit before starting/stopping.
     await flushDelay();
-    if (type === "START" || type.endsWith("_PICKER")) {
+    if (type === "START" || type === "ALIGN_IN_VIEWER" || type.endsWith("_PICKER")) {
       await targetReady;
       if (!Number.isInteger(selectedTab?.id)) throw new Error("[UI-002] 请在直播网页上点击扩展图标，再点击开始延迟。");
     }
@@ -172,7 +176,7 @@ async function command(type) {
       return;
     }
     render(await send(type, type === "START" ? { tabId: selectedTab.id, mode: state.mode || "audio" }
-      : type.endsWith("_PICKER") ? { tabId: selectedTab.id } : {}));
+      : type === "ALIGN_IN_VIEWER" || type.endsWith("_PICKER") ? { tabId: selectedTab.id } : {}));
     if (type === "ELEMENT_PICKER") window.close();
   } catch (error) { uiError = errorText(error, "[UI-004] 无法执行面板操作。"); }
   finally { busy = false; render(); }
@@ -217,6 +221,8 @@ async function flushDelay() {
 
 $("start").addEventListener("click", () => void command("START"));
 $("stop").addEventListener("click", () => void command("STOP"));
+$("align-in-viewer").addEventListener("click", () => void command("ALIGN_IN_VIEWER"));
+$("switch-audio").addEventListener("click", () => void command("SWITCH_TO_AUDIO"));
 $("open-viewer").addEventListener("click", () => void command("OPEN_VIEWER"));
 $("pick-region").addEventListener("click", () => {
   if ($("region").value !== "element") return void command("CROP_PICKER");

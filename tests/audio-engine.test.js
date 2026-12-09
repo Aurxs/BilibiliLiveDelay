@@ -183,3 +183,41 @@ test("timeout helper disposes a late resolved value", async () => {
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(disposed, true);
 });
+
+test("muted shadow DelayGraph tracks delay silently and AudioEngine.adopt unmutes without recapturing", async () => {
+  const f = fixture();
+  await f.context.resume();
+  const shadowStream = { getTracks: () => [f.track], getAudioTracks: () => [f.track] };
+  const graph = new DelayGraph(f.context, f.context.createMediaStreamSource(shadowStream), 30, f.context.destination, { muted: true });
+  assert.equal(graph.muted, true);
+  assert.equal(graph.gain.gain.value, 0);
+  f.context.currentTime = 35;
+  graph.setDelay(25);
+  assert.equal(graph.target, 25);
+  assert.equal(graph.gain.gain.calls.some(call => call[0] === "ramp" && call[1] === 1), false);
+  const videoTrack = new Track(f.log);
+  videoTrack.enabled = false;
+  const captureStream = { getTracks: () => [f.track, videoTrack], getAudioTracks: () => [f.track] };
+  const adopted = await f.engine.adopt({
+    stream: captureStream,
+    context: f.context,
+    graph,
+    tabId: 5,
+    tabTitle: "Test",
+    sessionId: "session1",
+    delay: 25,
+  });
+  assert.equal(f.captures(), 0);
+  assert.equal(adopted.active, true);
+  assert.equal(adopted.mode, "audio");
+  assert.equal(adopted.phase, "running");
+  assert.equal(adopted.delay, 25);
+  assert.equal(adopted.bufferRemaining, 0);
+  assert.equal(videoTrack.readyState, "live");
+  assert.equal(graph.muted, false);
+  assert.equal(graph.gain.gain.calls.some(call => call[0] === "ramp" && call[1] === 1), true);
+  await f.engine.stop();
+  assert.equal(f.track.stops, 1);
+  assert.equal(videoTrack.stops, 1);
+  assert.equal(f.context.state, "closed");
+});

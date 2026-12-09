@@ -51,40 +51,81 @@ export class AudioEngine {
       });
       if (this.generation !== token) { stopTracks(stream); return this.snapshot(); }
       session.stream = stream;
-      const tracks = stream.getAudioTracks();
-      if (!tracks.length || tracks.some(track => track.readyState === "ended")) {
-        throw new Error("[AUD-001] 采集流没有可用音轨，请回到网页重新启动。");
-      }
-      for (const track of tracks) {
-        this.listen(session, track, "ended", () => void this.fail(session, "interrupted", "[AUD-002] 标签页音频采集已结束，已恢复网页原声。请回到网页重新启动。"));
-        this.listen(session, track, "mute", () => this.updateHealth(session));
-        this.listen(session, track, "unmute", () => this.updateHealth(session));
-      }
-      const context = this.createContext();
-      session.context = context;
-      // resume before wiring live input; no direct passthrough while starting.
-      await withTimeout(context.resume(), 4000, undefined, "[AUD-007] 等待音频输出启动超时。");
-      if (this.generation !== token) return this.snapshot();
-      if (context.state !== "running") throw new Error("[AUD-003] 音频输出未能启动，已释放采集。请回到网页重新启动。");
-      session.graph = new DelayGraph(context, context.createMediaStreamSource(stream), this.state.delay);
-      this.listen(session, context, "statechange", () => {
-        if (context.state === "closed") {
-          void this.fail(session, "error", "[AUD-004] 音频输出意外关闭，已释放采集。请重新启动。");
-        } else {
-          this.updateHealth(session);
-          if (context.state !== "running") void this.recover(session);
-        }
-      });
-      this.updateHealth(session);
-      // Local health check only: no worker heartbeat or repeated capture attempts.
-      session.timer = setInterval(() => {
-        if (session.context.state !== "running") void this.recover(session);
-      }, 2000);
-      return this.snapshot();
+      return await this.activate(session, token, value);
     } catch (error) {
       await this.fail(session, "error", errorText(error, "[AUD-008] 采集或音频输出启动失败，请回到直播页重试。"));
       return this.snapshot();
     }
+  }
+
+  async adopt({ stream, context, graph, tabId, tabTitle, sessionId, delay, notice = "已切回纯音频模式。" }) {
+    if (this.session) await this.stop();
+    const value = normalizeDelay(delay);
+    const token = ++this.generation;
+    const session = { token, stream, context: context || null, graph: graph || null, timer: null, recovering: false, listeners: [] };
+    this.session = session;
+    this.state = {
+      ...idleState(value), active: true, phase: "capturing",
+      tabId, tabTitle, sessionId, startedAt: Date.now(),
+    };
+    this.emit();
+    try {
+      return await this.activate(session, token, value, { context, graph, notice });
+    } catch (error) {
+      await this.fail(session, "error", errorText(error, "[AUD-011] 切回纯音频失败，请回到直播页重试。"));
+      return this.snapshot();
+    }
+  }
+
+  async activate(session, token, value, { context = null, graph = null, notice = "" } = {}) {
+    const tracks = session.stream?.getAudioTracks?.() || [];
+    if (!tracks.length || tracks.some(track => track.readyState === "ended")) {
+      throw new Error("[AUD-001] 采集流没有可用音轨，请回到网页重新启动。");
+    }
+    for (const track of tracks) {
+      this.listen(session, track, "ended", () => void this.fail(session, "interrupted", "[AUD-002] 标签页音频采集已结束，已恢复网页原声。请回到网页重新启动。"));
+      this.listen(session, track, "mute", () => this.updateHealth(session));
+      this.listen(session, track, "unmute", () => this.updateHealth(session));
+    }
+    let activeContext = context;
+    let activeGraph = graph;
+    if (!activeContext || !activeGraph || activeContext.state === "closed") {
+      try { activeGraph?.disconnect(); } catch { /* ignore */ }
+      activeContext = this.createContext();
+      activeGraph = null;
+    }
+    session.context = activeContext;
+    if (activeContext.state !== "running") {
+      // resume before wiring live input; no direct passthrough while starting.
+      await withTimeout(activeContext.resume(), 4000, undefined, "[AUD-007] 等待音频输出启动超时。");
+    }
+    if (this.generation !== token) return this.snapshot();
+    if (activeContext.state !== "running") throw new Error("[AUD-003] 音频输出未能启动，已释放采集。请回到网页重新启动。");
+    if (activeGraph) {
+      if (activeGraph.target !== value) activeGraph.setDelay(value);
+      activeGraph.unmute();
+      session.graph = activeGraph;
+    } else {
+      session.graph = new DelayGraph(activeContext, activeContext.createMediaStreamSource(session.stream), value);
+    }
+    this.listen(session, activeContext, "statechange", () => {
+      if (activeContext.state === "closed") {
+        void this.fail(session, "error", "[AUD-004] 音频输出意外关闭，已释放采集。请重新启动。");
+      } else {
+        this.updateHealth(session);
+        if (activeContext.state !== "running") void this.recover(session);
+      }
+    });
+    this.updateHealth(session);
+    if (this.state.phase === "running" && notice) {
+      this.state.notice = notice;
+      this.emit();
+    }
+    // Local health check only: no worker heartbeat or repeated capture attempts.
+    session.timer = setInterval(() => {
+      if (session.context.state !== "running") void this.recover(session);
+    }, 2000);
+    return this.snapshot();
   }
 
   listen(session, target, event, handler) {
@@ -124,6 +165,7 @@ export class AudioEngine {
 
   setDelay(delay) {
     this.state.delay = normalizeDelay(delay);
+    if (this.state.phase === "running") this.state.notice = "";
     this.session?.graph?.setDelay(this.state.delay);
     this.emit();
     return this.snapshot();

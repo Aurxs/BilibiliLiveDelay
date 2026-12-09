@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AVEncoder, CaptureClock } from '../av-encoder.js';
+import { AVEncoder, CaptureClock, FRAGMENT_DURATION } from '../av-encoder.js';
 import { initSegment, mediaSegment } from '../fragmented-mp4.js';
 import { VIDEO_PRESETS } from '../video-options.js';
 
@@ -61,7 +61,8 @@ test('sample queues release bytes as complete fragments are sent, and never accu
     encoder.output('video', chunk(Math.round(i * 1e6 / 50), i % 50 ? 'delta' : 'key'), i ? {} : { decoderConfig: { description: Uint8Array.of(1) } });
     encoder.output('audio', chunk(i * 21333, 'key'), i ? {} : { decoderConfig: { description: Uint8Array.of(0x11,0x90) } });
   }
-  assert.ok(output.length >= 8);
+  assert.equal(FRAGMENT_DURATION, 125_000);
+  assert.ok(output.length >= 15);
   assert.equal(output[0].toString('ascii', 4, 8), 'ftyp');
   assert.ok(output.slice(1).every(bytes => bytes.toString('ascii', 4, 8) === 'moof'));
   assert.equal(encoder.bytes, 8 * (encoder.samples.video.length + encoder.samples.audio.length));

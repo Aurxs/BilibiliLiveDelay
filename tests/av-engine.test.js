@@ -89,3 +89,43 @@ test('crop geometry updates only its session; losing the player releases capture
   assert.equal(engine.state.phase, 'interrupted'); assert.equal(engine.state.active, false);
   assert.equal(stopped, 1); assert.equal(closed, 1);
 });
+
+test('handoffToAudio preserves the original capture while disabling video and closing the encoder', async () => {
+  const events = [];
+  const audioTrack = { readyState: 'live', enabled: true, stop() { assert.fail('Handoff ended audio'); } };
+  const videoTrack = { readyState: 'live', enabled: true, stop() { assert.fail('Stopping video ends Chrome tab capture'); } };
+  const shadowContext = { state: 'running', async close() { events.push('shadow:close'); } };
+  const shadowGraph = { muted: true, disconnect() { events.push('shadow:disconnect'); } };
+  const engine = new AVEngine({ mediaDevices: {} });
+  const session = {
+    listeners: [() => events.push('listeners:removed')],
+    stream: { getTracks: () => [audioTrack, videoTrack], getAudioTracks: () => [audioTrack], getVideoTracks: () => [videoTrack] },
+    encoder: { async close() { events.push('encoder:close'); } },
+    channel: {
+      postMessage(msg) {
+        events.push(`channel:${msg.type}`);
+        assert.deepEqual(msg, { type: 'STOP', handoff: true });
+      },
+      close() { events.push('channel:close'); },
+    },
+    shadowContext,
+    shadowGraph,
+  };
+  engine.session = session;
+  engine.state = { ...idleState(18.5), active: true, mode: 'av', alignAudio: true, tabId: 8, tabTitle: 'Live', sessionId: 's1' };
+  const pending = engine.handoffToAudio();
+  assert.equal(videoTrack.enabled, false); // The viewer sent no RELEASED acknowledgement.
+  const handoff = await pending;
+  assert.equal(engine.session, null);
+  assert.equal(handoff.delay, 18.5);
+  assert.equal(handoff.context, shadowContext);
+  assert.equal(handoff.graph, shadowGraph);
+  assert.equal(handoff.stream, session.stream);
+  assert.equal(audioTrack.enabled, true);
+  assert.equal(videoTrack.enabled, false);
+  assert.equal(videoTrack.readyState, 'live');
+  assert.ok(events.includes('channel:STOP'));
+  assert.ok(events.includes('encoder:close'));
+  assert.equal(events.includes('shadow:close'), false);
+  assert.equal(events.includes('shadow:disconnect'), false);
+});

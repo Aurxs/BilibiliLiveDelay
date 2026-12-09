@@ -1,6 +1,6 @@
 import { MAX_DELAY, errorText, normalizeDelay } from "./shared.js";
 
-export const SAFETY_BUFFER = 0.75;
+export const SAFETY_BUFFER = 0;
 export const RETAIN_SECONDS = MAX_DELAY + 15;
 
 // Every src/currentTime operation here belongs to OUR extension video element.
@@ -82,13 +82,19 @@ export class AVPlayback {
   liveTime() {
     return this.origin === undefined ? this.range().end : Math.max(0, (performance.timeOrigin + performance.now() - this.origin) / 1000);
   }
+  seekMargin() {
+    return this.delay >= 0.5 ? 0.15 : 0.04 + (0.15 - 0.04) * (this.delay / 0.5);
+  }
+  resumeMargin() {
+    return this.delay >= 0.5 ? 0.25 : 0.05 + (0.25 - 0.05) * (this.delay / 0.5);
+  }
   seekTarget(start, end) {
-    return Math.max(start + 0.01, Math.min(end - 0.15, this.liveTime() - this.delay - SAFETY_BUFFER));
+    return Math.max(start + 0.01, Math.min(end - this.seekMargin(), this.liveTime() - this.delay));
   }
   pump() {
     if (this.closed || !this.buffer || this.buffer.updating || this.mediaSource.readyState !== "open") return;
     const { end } = this.range();
-    const retention = Math.min(RETAIN_SECONDS, this.delay + SAFETY_BUFFER + 6);
+    const retention = Math.min(RETAIN_SECONDS, this.delay + 6);
     const removeBefore = Math.min(end - retention, this.video.currentTime - 3);
     try {
       if (removeBefore > this.removedThrough + 1) {
@@ -152,9 +158,11 @@ export class AVPlayback {
   tick() {
     if (this.closed) return;
     const { start, end } = this.range();
-    const desired = this.delay + SAFETY_BUFFER;
+    const desired = this.delay;
+    const resumeMargin = this.resumeMargin();
+    const minStart = Math.max(desired, resumeMargin);
     let remaining = Math.max(0, desired - (this.liveTime() - this.video.currentTime));
-    if (!this.started && end - start >= desired) {
+    if (!this.started && end - start >= minStart) {
       this.video.currentTime = this.seekTarget(start, end);
       this.started = true;
     }
@@ -174,14 +182,15 @@ export class AVPlayback {
           this.video.pause();
           this.video.currentTime = this.seekTarget(start, end);
         }
-        if (this.video.paused && end - this.video.currentTime > 0.25) void this.play();
+        if (this.video.paused && end - this.video.currentTime > resumeMargin) void this.play();
       }
     }
     remaining = Math.max(0, desired - (this.liveTime() - this.video.currentTime));
-    if (!this.started) remaining = Math.max(remaining, desired - (end - start));
+    if (!this.started) remaining = Math.max(remaining, minStart - (end - start));
     this.onStatus({ phase: !this.started ? "capturing" : this.video.readyState < 3 ? "interrupted" : "running",
       bufferRemaining: !this.started ? remaining : 0, pauseRemaining: this.adjusting ? remaining : 0,
       actualDelay: this.started ? Math.max(0, end - this.video.currentTime) : null,
+      clockDelay: this.started ? Math.max(0, this.liveTime() - this.video.currentTime) : null,
       bufferedSeconds: end - start, blocked: this.blocked,
       notice: this.blocked ? "请在延迟播放页点击「播放声音与画面」，允许 Chrome 输出。"
         : this.started && this.video.readyState < 3 ? "采集数据暂时不足，正在等待恢复；不会操作原网页播放器。" : "" });

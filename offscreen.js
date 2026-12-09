@@ -12,6 +12,7 @@ const audioEngine = new AudioEngine({
 });
 const avEngine = new AVEngine({
   mediaDevices: navigator.mediaDevices,
+  createContext: () => new AudioContext({ latencyHint: "playback" }),
   onChange: notify,
   openViewer: async sessionId => {
     const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, target: "worker", type: "OPEN_STARTING_VIEWER", sessionId });
@@ -25,7 +26,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || message?.channel !== CHANNEL || message.target !== "offscreen") return;
   let operation;
   try {
-    if (["DELAY", "QUALITY"].includes(message.type) && message.sessionId &&
+    if (["DELAY", "QUALITY", "SWITCH_TO_AUDIO"].includes(message.type) && message.sessionId &&
         (engine !== avEngine || !engine.session || engine.state.sessionId !== message.sessionId)) throw new Error("[OFF-001] 播放已结束。");
     switch (message.type) {
       case "STATE": operation = engine.snapshot(); break;
@@ -33,6 +34,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "START":
         if (!engine.snapshot().active) engine = message.data.mode === "av" ? avEngine : audioEngine;
         operation = engine.start(message.data); break;
+      case "SWITCH_TO_AUDIO":
+        operation = (async () => {
+          if (engine !== avEngine || !avEngine.session) throw new Error("[OFF-005] 当前未在音画模式运行，无法切回纯音频。");
+          const handoff = await avEngine.handoffToAudio();
+          engine = audioEngine;
+          await audioEngine.adopt(handoff);
+        })();
+        break;
       case "STOP": operation = engine.stop(message.reason); break;
       case "DELAY": operation = engine.setDelay(message.delay); break;
       case "QUALITY": operation = avEngine.setQuality(message.quality); break;

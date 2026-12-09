@@ -49,6 +49,10 @@ main:fullscreen video { height: 100vh; }
 .range-ends, .quality-row { display: flex; align-items: center; justify-content: space-between; }
 .range-ends { color: #b2bac7; font-size: 11px; }
 .quality-row { border-top: 1px solid #ffffff20; margin-top: 10px; padding-top: 10px; }
+.mode-action-row { border-top: 1px solid #ffffff20; margin-top: 10px; padding-top: 10px; }
+#switch-audio { width: 100%; padding: 7px 12px; font-size: 12px; background: #2c3442; border-color: #4f5e76; color: #ebf3ff; }
+#switch-audio:enabled:hover { background: #384355; }
+#switch-audio:disabled { opacity: .5; cursor: default; }
 #quality {
   appearance: none; -webkit-appearance: none; font: inherit; color: inherit;
   background-color: #303641; border: 1px solid #505967; border-radius: 5px;

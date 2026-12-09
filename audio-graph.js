@@ -3,19 +3,20 @@ import { normalizeDelay, MAX_DELAY } from "./shared.js";
 // One output path only: source -> DelayNode -> GainNode -> destination.
 // Never connect the source directly to the destination.
 export class DelayGraph {
-  constructor(context, source, initialDelay, destination = context.destination) {
+  constructor(context, source, initialDelay, destination = context.destination, { muted = false } = {}) {
     this.context = context;
     this.source = source;
     this.delay = context.createDelay(MAX_DELAY);
     this.gain = context.createGain();
     this.target = normalizeDelay(initialDelay);
+    this.muted = Boolean(muted);
     this.startedAt = context.currentTime;
     this.transition = { from: this.target, to: this.target, start: this.startedAt, end: this.startedAt };
     this.resumeAt = this.startedAt;
     this.settledAt = this.startedAt;
     // Set the initial delay BEFORE connecting live input, avoiding a dry burst.
     this.delay.delayTime.setValueAtTime(this.target, this.startedAt);
-    this.gain.gain.setValueAtTime(1, this.startedAt);
+    this.gain.gain.setValueAtTime(this.muted ? 0 : 1, this.startedAt);
     source.connect(this.delay);
     this.delay.connect(this.gain);
     this.gain.connect(destination);
@@ -37,9 +38,11 @@ export class DelayGraph {
     param.cancelScheduledValues(now);
     param.setValueAtTime(previous, now);
     const gain = this.gain.gain;
-    gain.cancelAndHoldAtTime(now);
     const muteAt = now + 0.02;
-    gain.linearRampToValueAtTime(0, muteAt);
+    if (!this.muted) {
+      gain.cancelAndHoldAtTime(now);
+      gain.linearRampToValueAtTime(0, muteAt);
+    }
     if (next > previous) {
       // Increase delay ONLY while output is silent. A slope of 1 holds the read
       // position still while incoming audio continues filling the buffer.
@@ -57,10 +60,27 @@ export class DelayGraph {
       this.resumeAt = muteAt + 0.03;
     }
     this.settledAt = this.resumeAt + 0.02;
-    gain.setValueAtTime(0, this.resumeAt);
-    gain.linearRampToValueAtTime(1, this.settledAt);
+    if (!this.muted) {
+      gain.setValueAtTime(0, this.resumeAt);
+      gain.linearRampToValueAtTime(1, this.settledAt);
+    }
     this.target = next;
     return next;
+  }
+
+  unmute() {
+    if (!this.muted) return;
+    this.muted = false;
+    const now = this.context.currentTime;
+    const gain = this.gain.gain;
+    gain.cancelAndHoldAtTime(now);
+    if (now < this.resumeAt) {
+      gain.setValueAtTime(0, this.resumeAt);
+      gain.linearRampToValueAtTime(1, this.settledAt);
+    } else {
+      gain.setValueAtTime(0, now);
+      gain.linearRampToValueAtTime(1, now + 0.02);
+    }
   }
 
   timing() {
