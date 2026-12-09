@@ -1,24 +1,23 @@
 <div align="center">
 
-<img src="docs/assets/hero.svg" alt="BilibiliLiveDelay：让解说，跟上画面。纯矢量控制面板示意，支持 0～60 秒音频或音画延迟。" width="100%">
+<img src="docs/assets/hero.svg" alt="BilibiliLiveDelay：让解说，跟上画面。纯矢量控制面板示意，支持音频或音画延迟。" width="100%">
 
 # BilibiliLiveDelay
 
 **让直播解说，跟上你正在看的画面。**
 
-独立延迟浏览器标签页的声音，或同时延迟播放器画面与声音。
-专为 F1 双流观看场景制作，也适用于其他网页直播。
+把浏览器里任意一个标签页的声音（或画面 + 声音）往后延几秒到两分半，专为 F1 双流看赛打造，也适用于其他网页直播。
 
 [![最新正式版](https://img.shields.io/github/v/release/Aurxs/BilibiliLiveDelay?label=version&color=2769d3)](https://github.com/Aurxs/BilibiliLiveDelay/releases/latest)
-[![Chrome](https://img.shields.io/badge/Chrome-116%2B-f0b429)](#quick-start)
+[![Chrome](https://img.shields.io/badge/Chrome-116%2B-f0b429)](#安装方法)
 [![Manifest](https://img.shields.io/badge/Manifest-V3-6b5bd2)](manifest.json)
 [![License](https://img.shields.io/badge/license-MIT-27a46a)](LICENSE)
 
-**[从 Edge 扩展商店安装](https://microsoftedge.microsoft.com/addons/detail/ijgpaikhpfjjmiimfocfnjbamigokgih)** · **[下载最新整合包](https://download.aurxs.dev/BilibiliLiveDelay.zip)** · [所有 Release](https://github.com/Aurxs/BilibiliLiveDelay/releases)
+**[Edge 扩展商店安装](https://microsoftedge.microsoft.com/addons/detail/ijgpaikhpfjjmiimfocfnjbamigokgih)** · **[下载最新整合包](https://download.aurxs.dev/BilibiliLiveDelay.zip)** · [GitHub Releases](https://github.com/Aurxs/BilibiliLiveDelay/releases) · [浏览器兼容性自测](https://aurxs.github.io/BilibiliLiveDelay/)
 
-[快速安装](#quick-start) · [功能](#features) · [工作原理](#how-it-works) · [测试记录](TESTING.md) · [反馈问题](https://github.com/Aurxs/BilibiliLiveDelay/issues)
+[安装方法](#安装方法) · [使用指南](#使用指南) · [常见问题](#常见问题) · [架构说明](docs/ARCHITECTURE.md) · [测试指南](TESTING.md)
 
-<sub>Native JavaScript · No build step · Audio and video processed on your device</sub>
+<sub>原生 JavaScript · 零第三方运行时依赖 · 音视频全程在本地处理</sub>
 
 </div>
 
@@ -26,281 +25,222 @@
 
 ## 为什么做这个工具？
 
-你在 Safari 看 F1 官方纯净流，在 Chrome 听 B 站中文解说，却发现解说比画面快了半分钟：刚准备看超车，结果已经被提前说出来了。
+看 F1 时经常遇到双流不同步：一边用 Safari 看官方纯净流，另一边在 Chrome 听 B 站中文解说，结果解说比画面快了二三十秒——还没看到超车，剧透先到了。
 
-**BilibiliLiveDelay 把更快的那一路延后。** 默认延迟 30 秒，从插件按钮随时微调，让解说与比赛画面对齐。
+**BilibiliLiveDelay 负责把快的那一路延后。** 它直接捕获 Chrome/Edge 标签页的音视频输出，在本地完成缓冲和延迟播放，不改动原网页播放器，也不拦截任何网络请求。
 
-它通过 Chrome 标签页捕获 API 获取浏览器输出，在本机完成缓冲与延迟播放。
+## 核心功能
 
-**从 v1.6.0 起**，音画模式支持[点选网页组件](#capture-region)，可单独采集播放器或比分板。
+- **纯音频延迟**：原网页画面照常播放，只把声音延后，适合双浏览器对齐解说。
+- **音画一起延迟**：在独立播放页观看延后的画面与声音，支持全屏、底栏微调和画质切换。
+- **看画面对齐后切回纯音频**：纯音频模式下可临时切到音画播放页看着画面对表，调准后一键切回纯音频，无缝接着播。
+- **灵活的采集范围**：音画模式支持自动识别播放器、点选网页组件、手动框选、采集整个标签页。
+- **最长 150 秒延迟**：默认 0～60 秒（0.1 秒步进），开启「长延迟」可调到 150 秒，点击秒数可直接输入。
+- **调延迟不变调**：加延迟时暂停倒计时，减延迟时直接跳过缓冲，不会出现加速/减速变声。
+- **本地离线处理**：无服务器、无账号、无遥测，音视频数据只在内存里流转，不落盘。
 
-<a id="features"></a>
+## 安装方法
 
-## 功能一览
+> 不确定当前浏览器是否支持？先打开 [浏览器兼容性自测](https://aurxs.github.io/BilibiliLiveDelay/) 看一眼检测结果。支持 **Chrome 116+** 与桌面版 **Edge**，推荐使用最新版桌面 [Google Chrome](https://www.google.cn/chrome/) 或 Edge。
 
-| 功能 | 你可以做什么 |
-| --- | --- |
-| 🎧 纯音频延迟 | 保持 Chrome 原视频播放，只延后声音，与另一浏览器画面对齐 |
-| 🎬 音画一起延迟 | 在扩展播放页观看延后的声音与画面，支持全屏 |
-| ✂️ 音画采集范围 | 自动识别播放器、点选网页组件、手动框选或采集整个标签页 |
-| ⏱️ 最长 150 秒延迟 | 默认量程为 0～60 秒，切换「长延迟」可调至 150 秒，也可点击秒数直接输入 |
-| 🔊 调节时保持正常音调 | 增加延迟暂停输出并倒计时恢复；减少延迟跳过已有缓冲 |
-| 🖥️ 四档目标画质 | 720p/30、720p/60、1080p/30、1080p/60 |
-| 🪟 工具栏控制面板 | 点击插件按钮调节；关闭面板后继续运行 |
-| 🔒 本地处理 | 无服务器、账号、遥测或云端音视频上传 |
+### Edge（推荐：商店一键安装）
 
-原生 JavaScript、HTML、CSS。**运行时无第三方依赖，无需构建。**
+用桌面版 Edge 打开 [Live Audio Sync 商店页面](https://microsoftedge.microsoft.com/addons/detail/ijgpaikhpfjjmiimfocfnjbamigokgih)，点击「获取」即可，无需开启开发者模式。
 
-<a id="quick-start"></a>
+### Chrome（手动加载解压版）
 
-## 快速安装
+1. 下载扩展包：前往 [GitHub 最新 Release](https://github.com/Aurxs/BilibiliLiveDelay/releases/latest) 下载扩展 ZIP，或直接[下载最新整合包](https://download.aurxs.dev/BilibiliLiveDelay.zip)（整合包需先解压一次，再解压里面的扩展 ZIP）。
+2. 将扩展 ZIP 解压到一个**准备长期保留的文件夹**（删除该文件夹会导致扩展失效）。
+3. 在 Chrome 地址栏打开 `chrome://extensions`（Edge 为 `edge://extensions`），打开右上角**开发者模式**。
+4. 点击**加载已解压的扩展程序**，选中能直接看到 `manifest.json` 的那一层文件夹。
+5. 在浏览器工具栏扩展菜单里固定 **Live Audio Sync · 直播音画延迟**，安装完成。
 
-**桌面浏览器兼容性**：已在 macOS 的 Chrome 和 Edge 上运行纯音频与音画模式。其他桌面 Chromium 浏览器如果支持本项目所用的 Manifest V3 扩展接口，理论上也可使用。纯音频依赖标签页采集和后台文档，音画模式需要 WebCodecs H.264 编码、AAC 编解码和 MediaSource 分片 MP4 播放能力。实测版本和已知现象见[验证记录](TESTING.md)。
+<details>
+<summary><strong>关于 CRX 安装包（个人 Windows / Mac 用户可略过）</strong></summary>
 
-想确认自己的浏览器能否使用？打开[浏览器兼容性自测](https://aurxs.github.io/BilibiliLiveDelay/)。打开即可看到当前浏览器的音视频检测结果，以及按版本估算的 Manifest V3、`tabCapture` 和 `offscreen` 支持情况。推荐使用最新版桌面 [Google Chrome](https://www.google.cn/chrome/)。
+CRX 是已签名的扩展安装包，仅适用于：
+- **Linux 版 Chrome**（支持手动安装商店外 CRX）；
+- **企业策略管理的 Windows / macOS Chrome**；
+- 其他明确允许本地安装 CRX 的 Chromium 浏览器。
 
-### Edge：从扩展商店安装（推荐）
+在普通个人 Windows 或 Mac 上，即使 CRX 有签名，拖进 Chrome 也会被禁用并提示“该扩展程序未列在 Chrome 应用商店中”。请直接使用上面的 ZIP 方式安装。详见 [Chrome 官方分发说明](https://developer.chrome.com/docs/extensions/how-to/distribute)。
 
-用桌面版 Edge 打开 [Live Audio Sync 商店页面](https://microsoftedge.microsoft.com/addons/detail/ijgpaikhpfjjmiimfocfnjbamigokgih)，点击「获取」并确认添加扩展，无需开启开发者模式。
+</details>
 
-### Chrome：下载并解压扩展 ZIP
+## 使用指南
 
-从 [GitHub 最新 Release](https://github.com/Aurxs/BilibiliLiveDelay/releases/latest) 的附件中下载扩展 ZIP，解压到一个打算长期保留的文件夹。也可以[下载最新整合包](https://download.aurxs.dev/BilibiliLiveDelay.zip)：先解压整合包，再解压里面的扩展 ZIP。下一步要选择的是能直接看到 `manifest.json` 的文件夹。
-
-#### 加载已解压的扩展
-
-1. 在 **Chrome 116+** 打开 `chrome://extensions`，或在桌面版 **Edge** 打开 `edge://extensions`。
-2. 开启「开发者模式」。
-3. 点击「加载已解压的扩展程序」，选择解压后包含 `manifest.json` 的 **扩展文件夹**。
-4. 在工具栏扩展菜单中固定 **Live Audio Sync · 直播音画延迟**。
-
-完成。安装无需 Node.js，也无需启动服务器。
-
-### 什么时候可以用 CRX？
-
-CRX 是签名的扩展安装包，适用于以下情况：
-
-- **Linux 版 Google Chrome** 支持手动安装商店外的 CRX。
-- **由组织管理的 Windows 或 macOS 版 Chrome** 可以由管理员通过企业策略部署自托管的 CRX。
-- **其他浏览器**如果明确支持安装本地 CRX，可以按该浏览器的说明安装。
-
-在普通个人 Windows 或 Mac 上，即使 CRX 已由项目签名，直接拖进 Chrome 仍可能被禁用，并显示“该扩展程序未列在 Chrome 应用商店中”。遇到这条提示，请使用上面的 ZIP 安装步骤。[Chrome 官方分发说明](https://developer.chrome.com/docs/extensions/how-to/distribute)
-
-## 使用：F1 双流同步
-
-### 只延迟中文解说
+### 场景一：只延迟解说（F1 双流同步）
 
 ```text
 Safari：F1 官方画面 ──────────────────→ 你看到的比赛
 Chrome：B 站中文解说 → 缓冲 30 秒 ────→ 你听到的解说
 ```
 
-1. 在 Safari 播放纯净流，在 Chrome 打开正常播放的 B 站直播间。
-2. **在 B 站直播标签页点击插件图标**，选择「纯音频」。
-3. 设为 **30.0 秒**，点击「开始延迟」。初次启动需等待缓冲。
-4. 听到延迟后的解说时，用 `−0.5s` / `+0.5s` 微调，与 Safari 画面对齐。
-5. 点击「停止延迟」释放采集、丢弃剩余缓冲，恢复网页当前时刻的声音。
+1. 在 Safari 打开比赛画面，在 Chrome 打开正常播放的中文解说直播间。
+2. **切到 B 站直播标签页**，点击工具栏插件图标，选择「纯音频」。
+3. 设好延迟（默认 **30.0 秒**），点击「开始延迟」。初次启动需等待对应秒数的缓冲填满。
+4. 听到延迟后的解说时，用 `−0.5s` / `+0.5s` 或拖动滑条微调对齐。
+5. 观看结束点击「停止延迟」，立即释放采集并恢复网页实时声音。
 
-纯音频模式只处理当前选择的 Chrome 标签页音频。
+> **小技巧：看着画面对表更准**
+> 纯音频运行期间，可以在源标签页的插件面板点击「去音画延迟页对齐」。在播放页看着延迟画面把秒数调准后，再点「对齐完成，切回纯音频」，就能保留调好的延迟和已有缓冲继续纯音频播放。
 
-纯音频运行时，可在源标签页的扩展面板点击「去音画延迟页对齐」。通过播放页微调后，在播放页或扩展面板点击「对齐完成，切回纯音频」，继续使用调好的延迟和已经填充的音频缓冲。
+### 场景二：声音与画面一起延迟
 
-### 声音与画面一起延迟
+1. 在直播标签页打开插件面板，选择「音画一起」。
+2. 选好**采集范围**和**目标画质**，点击「开始延迟」。
+3. 插件会自动打开延迟播放页并在缓冲完成后开始播放（如浏览器拦截自动播放，点一下页面上的「播放声音与画面」即可）。
+4. 在播放页底栏微调秒数；点击中间的秒数可展开滑条或切换画质。全屏时点击右下角秒数展开控件。
 
-1. 在源直播网页的插件面板选择「音画一起」。
-2. 选择采集范围与目标画质，点击「开始延迟」。
-3. 扩展打开自己的延迟播放页，缓冲完成后开始播放。需要时点击「播放声音与画面」允许 Chrome 输出。
-4. 用播放页底栏的按钮微调延迟，点中间的秒数可拖动滑条或切换画质。全屏时，点右下角的秒数展开控件。
-
-**关闭控制面板会继续运行。关闭或刷新延迟播放页会结束本次音画采集。** 切换画质后，已有缓冲会接着播放。使用模式选择或更改采集范围时，需先停止。
+**注意**：关闭工具栏面板不会中断延迟；但**关闭或刷新延迟播放页**会结束本次音画采集。切换运行模式或采集范围前需要先停止当前会话。
 
 <a id="capture-region"></a>
 
-### 选择采集范围
+### 选择采集范围（音画模式）
 
-| 范围 | 适用场景 |
+| 模式 | 适合什么时候用 | 说明 |
+| --- | --- | --- |
+| **自动识别播放器**（默认） | 大多数直播站 | 自动定位 B 站、央视频、企鹅体育、腾讯体育的主视频；其他网站默认选最大可见视频 |
+| **点选网页组件** | 只要播放器、比分板等局部区域 | 点击「在网页中点选组件」，鼠标悬停预览，`↑` / `↓` 切换父子层级，点击保存；按 `Esc` 取消 |
+| **手动框选** | 自动识别失败，或播放器在跨域 iframe 里 | 截取当前页静态预览，拖出矩形保存；网页滚动或缩放窗口后需重新框选 |
+| **整个标签页** | 想保留完整网页（含聊天栏等） | 直接捕获整个视口 |
+
+- 自动模式要求播放器完整露在视口内；央视频、企鹅体育和腾讯体育会自动裁掉播放器四周留白，并在窗口缩放或网页全屏时跟随更新。
+- 区域采集录的是浏览器实际渲染的画面，叠在视频上的弹幕和控件会一并保留；音频始终取自整个源标签页。
+
+### 调节延迟时会发生什么？
+
+| 操作 | 实际效果 |
 | --- | --- |
-| **自动识别播放器** · 默认 | 在 B 站、央视频、企鹅体育直播页和腾讯体育比赛直播页优先定位主视频，其他网页选择最大可见视频 |
-| **点选网页组件** | 在网页上悬停预览边界，点击选中播放器、比分板或其他可见组件 |
-| **手动框选** | 自动定位失败，或播放器位于跨域 iframe 内 |
-| **整个标签页** | 希望保留网页整体画面 |
+| **增加延迟**（如 30s → 35s） | 暂停输出约 5 秒并显示倒计时，同时后台继续缓存，倒计时结束自动恢复 |
+| **减少延迟**（如 35s → 30s） | 直接跳过约 5 秒已有缓冲，以正常语速继续播放 |
+| **拖动滑块** | 拖动时只预览数字，松手后才生效 |
+| **停止后重启** | 清空旧缓冲，重新等待所选延迟 |
 
-组件模式下，点击「在网页中点选组件」，用 ↑ / ↓ 切换外层或内层，点击组件即可保存选区。按 Esc 或重新打开面板点击「取消选择」，均可退出点选并保留上次选区。保存后，面板按钮变为「重选组件」。点击「开始延迟」才开始采集。采集跟随组件的可见矩形，音频来自整个源标签页。刷新网页或组件被替换后需要重新点选。嵌入页面可选中整个 iframe，选取其中一部分可用手动框选。
+### 画质档位与资源占用
 
-自动模式要求播放器完整显示在网页视口内。手动模式先点击「框选当前网页的视频区域」，在本地截图预览中拖出矩形并保存，再回到源网页开始；滚动源网页或改变窗口尺寸后需要重新框选。
+| 目标档位 | 视频目标码率 | 说明 |
+| --- | ---: | --- |
+| **720p / 30fps**（默认） | 4 Mbps | 占用最低，建议先从这档开始 |
+| **720p / 60fps** | 6 Mbps | 画面更流畅，适合高速运动赛事 |
+| **1080p / 30fps** | 8 Mbps | 更高分辨率 |
+| **1080p / 60fps** | 10 Mbps | 画质最高，CPU/GPU 与内存缓冲占用也最高 |
 
-央视频和企鹅体育按直播视频的原始比例、网页缩放方式和对齐位置计算画面边界。调整窗口大小或切换网页全屏时，选区随画面更新，播放器在画面四周留出的空白会被裁掉。区域模式捕获浏览器实际显示的画面，叠在画面上的弹幕和控件也会保留。
+音频固定为 128 kbps AAC，视频使用可变码率。输出会保持选区原始宽高比，不会把小尺寸选区强行放大。面板里可以直接查看源尺寸、实际输出尺寸、短时帧率和平均码率。
 
-### 延迟调节会发生什么？
+## 隐私与权限
 
-| 操作 | 输出行为 |
-| --- | --- |
-| 30 → 35 秒 | 暂停输出约 5 秒，直播继续采集，面板显示倒计时，随后自动恢复 |
-| 35 → 30 秒 | 跳过约 5 秒缓冲内容，以正常速度继续播放 |
-| 拖动滑块 | 拖动时预览，松手后应用 |
-| 停止后重启 | 丢弃旧缓冲，重新等待所选延迟 |
-
-调节时保持正常音调，通过暂停、淡入淡出或跳过缓冲完成切换。
-
-## 画质与资源占用
-
-| 目标档位 | 请求的视频目标码率 |
-| --- | ---: |
-| 720p / 30fps · 默认 | 4 Mbps |
-| 720p / 60fps | 6 Mbps |
-| 1080p / 30fps | 8 Mbps |
-| 1080p / 60fps | 10 Mbps |
-
-音频目标码率为 128 kbps，视频使用可变码率。输出保持选区宽高比，小尺寸选区保留原始尺寸；面板可查看实际输出尺寸、播放帧率和平均码率。
-
-建议从默认档位开始，再按直播源和设备性能提高画质。高画质与长延迟会增加资源占用，缓存不足时可降低画质或缩短延迟。缓存策略见 [架构说明](docs/ARCHITECTURE.md)。
-
-<a id="how-it-works"></a>
-
-## 工作原理
-
-```mermaid
-flowchart LR
-    P[插件按钮面板] --> W[Service Worker 协调]
-    W -->|一次性流 ID| O[Offscreen Document 采集]
-    T[指定 Chrome 标签页] -->|tabCapture| O
-    O --> A[纯音频：Web Audio / DelayNode]
-    A --> S[延迟声音]
-    O --> V[音画：区域裁剪 / MP4 编码]
-    V --> B[播放页：MediaSource 缓冲]
-    B --> AV[延迟声音与画面]
-```
-
-Offscreen Document 承担采集和处理，控制面板关闭、Service Worker 休眠时，无需由它们维持音频。音画数据通过扩展同源通道进入自己的播放页，不经过 Service Worker 转发。
-
-每次只处理一个标签页。启动由用户点击触发；停止、不可恢复的采集错误或目标页关闭时，释放音轨、编码器与音频资源，并提示用户重新启动。
-
-### 权限与隐私
+插件只申请完成功能所需的 5 项最小权限：
 
 | 权限 | 用途 |
 | --- | --- |
-| `activeTab` | 用户点击图标后临时授权当前标签页 |
-| `tabCapture` | 获取指定标签页的音频或音画 |
-| `offscreen` | 在独立扩展文档中处理采集流 |
-| `storage` | 保存设置、更新检查结果与临时会话信息 |
-| `scripting` | 显示临时组件选择层、读取采集区域的位置和尺寸 |
+| `activeTab` | 点击插件图标后，临时获取当前标签页的授权 |
+| `tabCapture` | 捕获当前标签页的音频或音画流 |
+| `offscreen` | 在后台独立文档中处理采集与编码，关闭弹窗后不断流 |
+| `storage` | 保存用户设置、更新检查缓存与临时会话信息 |
+| `scripting` | 显示组件点选高亮层、只读获取播放器的位置和尺寸 |
 
-没有持久的全站访问权限、网络拦截、直播请求代理或遥测。不会读取直播流地址，也不修改源播放器的 `src`、`currentTime`、`playbackRate`、`crossOrigin`、音量或静音状态。
-
-打开面板时，插件会向 GitHub 查询最新正式版，结果缓存 6 小时。有新版时，点击右上角的「更新插件」即可在新标签页打开发行页。
-
-媒体数据仅存在于运行时内存，不保存录制文件；手动框选用的截图只暂存在本地 session storage，保存或关闭选择页后清除。
+- **没有全站持久权限、网络拦截或请求代理**，不读取直播流地址，也不碰原网页播放器的播放状态、进度、音量或静音。
+- **不上传、不落盘**：音视频数据仅在运行时内存中缓冲；手动框选用的截图暂存在本地 `session` 存储中，保存或关闭选区页后立即清除。
+- **更新检查**：打开面板时会请求一次 GitHub Releases 公开接口检查新版本（结果缓存 6 小时），有新版时右上角会提示「更新插件」。
 
 ## 常见问题
 
 <details>
-<summary><strong>会不会让 B 站反复切线路、转圈？</strong></summary>
+<summary><strong>会不会导致 B 站转圈、反复切线路？</strong></summary>
 
-扩展通过 Chrome 捕获标签页输出，保持源播放器正常播放。遇到卡顿时，可先停止扩展对比，再降低画质或缩短延迟。
-
-</details>
-
-<details>
-<summary><strong>为什么开始后暂时听不到声音？</strong></summary>
-
-第一次启动时没有历史音频，需要等待所选延迟填满。设为 30 秒就会先等待约 30 秒，音画模式还要等待可播放的分片。确认网页播放器本身没有被静音。
+不会主动干预原播放器。插件通过 Chrome 的标签页捕获接口读取输出，原网页照常播放。如果遇到卡顿，可以先点「停止延迟」对比是不是直播源本身的问题，再尝试降低画质档位或缩短延迟。
 
 </details>
 
 <details>
-<summary><strong>1080p 为什么可能比源网页模糊？</strong></summary>
+<summary><strong>点完「开始延迟」为什么暂时没声音？</strong></summary>
 
-输出来自浏览器画面的裁剪和重编码。扩大源播放器显示区域、提高直播源清晰度，有助于改善输出效果；面板可查看源尺寸、区域采样和实际输出尺寸。
-
-</details>
-
-<details>
-<summary><strong>缓存「配额」是什么？</strong></summary>
-
-Chrome 为媒体缓存设置的内存上限，与账号额度或流量无关。高码率和长延迟会更快达到上限。扩展会回收已播放数据；没有可回收空间仍失败时安全停止，可降低画质或缩短延迟后重新启动。
+初次启动时手里还没有历史缓存，必须等所选延迟填满（比如设 30 秒，就得先等大约 30 秒；音画模式还会多等首个可播放分片）。另外请确认原网页播放器本身没有被静音。
 
 </details>
 
 <details>
-<summary><strong>音画播放页仍然静音怎么办？</strong></summary>
+<summary><strong>1080p 为什么看起来比原网页略糊？</strong></summary>
 
-如果启动时源标签页被 Chrome 网站/标签页静音，音画播放页会继承该状态。需要听声音时，先取消源网站的 Chrome 静音，再停止并重新启动。插件不改变网页播放器自身的音量和静音设置。
+音画模式捕获的是浏览器渲染后的画面，再经本地有损重编码。把原网页播放器拉大（或网页全屏）、提高原直播清晰度，输出会清晰很多。你可以在面板里对比「源尺寸」「采样区域」和「实际输出尺寸」。
 
 </details>
 
 <details>
-<summary><strong>0 秒、0.1 秒精度与长期稳定性怎么理解？</strong></summary>
+<summary><strong>提示缓存「配额」不足是什么意思？</strong></summary>
 
-延迟从 0.0 秒起按 0.1 秒步进调整。音画模式按设定值定位播放，采集、编码、播放缓冲和输出设备会带来基础延迟。观看期间请保持 Chrome 运行并避免系统休眠。测量与耐久记录见 [TESTING.md](TESTING.md)。
+这是 Chrome 给媒体缓冲设置的内存上限，和账号额度或流量无关。高画质 + 长延迟更容易触顶。插件会自动回收已播过的缓冲；如果回收后仍不够用，会安全停止并提示你降低画质或缩短延迟。
 
 </details>
 
-## 验证与开发
+<details>
+<summary><strong>音画播放页没有声音怎么办？</strong></summary>
 
-回归检查、音频信号测量及 B 站实播记录见 [TESTING.md](TESTING.md)。
+如果启动时你用 Chrome 自身的「将网站/标签页静音」把源标签页静音了，播放页会继承这个静音状态。想听声音时，先取消源标签页的浏览器静音，再停止并重新启动延迟。
 
-最终 1.3 裁剪链路的静音实播观察：
+</details>
 
-| 项目 | 观察结果 |
-| --- | --- |
-| 自动播放器裁剪输出 | 实际 1920×1080 |
-| 短时播放统计 | 约 54.0～59.7fps |
-| 默认 30 秒下缓存范围 | 约 36.3～36.6 秒 |
-| 手动框选 | 保存、启动、选中区域播放与停止流程通过 |
+<details>
+<summary><strong>设成 0 秒为什么还是有一点延迟？</strong></summary>
 
-维护者可使用 Node.js 18+ 执行本地检查，无需安装依赖：
+0.0 秒是目标设置值（按 0.1 秒步进调节）。实际听到的时间还会包含浏览器采集、编码、缓冲以及蓝牙耳机等输出设备本身的固有延迟。
+
+</details>
+
+## 开发与发布
+
+本项目使用原生 JavaScript / HTML / CSS，**无需安装依赖，无需构建步骤**。本地检查与测试需要 Node.js 18+：
 
 ```bash
-cd BilibiliLiveDelay
-npm run check
-npm test
+npm run check   # 静态语法、MV3 权限、错误码唯一性及只读定位约束检查
+npm test        # 运行单元测试
 ```
 
-项目提供 `test/audio-test.html` 与 `test/av-test.html`，分别生成周期性编号短音，以及同钟时间码画面与短音，便于记录目标延迟和实际输出延迟。测试 file URL 时需在扩展详情开启「允许访问文件网址」，B 站使用无需开启。
-
-### 打包与发布
-
-GitHub Actions 在推送 `main` 或手动运行 **Package extension** 时生成 CRX、ZIP 与 SHA-256 校验文件，可在 Actions 的 Artifacts 中下载。推送 **`v版本号` 标签**时，会在打包成功后自动发布带附件的 [GitHub Release](https://github.com/Aurxs/BilibiliLiveDelay/releases)。标签、`manifest.json` 和 `package.json` 的版本必须一致。
-
-GitHub 的 Release webhook 会通知 Cloudflare Pages 同步最新正式版。下载服务分别校验 CRX 和 ZIP 的 SHA-256 后，将两份原始附件、中文安装说明组成的整合包 和版本信息一起写入 Workers KV。固定链接从 Cloudflare 提供文件，边缘缓存约两分钟。若同步失败，可在 GitHub 仓库的 Webhooks 设置中重新投递该事件。
-
-维护者需在仓库 Actions Secrets 中配置 **`CRX_PRIVATE_KEY`**，值为 RSA 私钥的完整 PEM 内容。所有版本复用同一把密钥，CRX 和 ZIP 的扩展 ID 因此保持一致；缺失密钥时打包会直接失败。私钥仅用于签名，不会进入安装包或 Git。
-
-本地打包需要 Node.js 18+ 和 Google Chrome：
-
-```bash
-npm run package -- --key /path/to/private-key.pem
-```
-
-默认使用 macOS 的标准 Chrome 路径，Linux 使用 `google-chrome`；其他安装位置可通过 `CHROME_PATH` 指定可执行文件。产物在 `dist/`，仅包含根目录的扩展 JS、HTML、CSS、清单及许可证，不包含测试、文档或开发配置。需要新增子目录资源时，应同步更新打包脚本。
-
-发布下一版本时，先同步两个版本文件、提交并推送，再推送与版本号一致的 `vX.Y.Z` 标签。可在 `docs/releases/v版本号.md` 提供该版本发布说明；未提供时由 GitHub 自动生成。
+### 目录结构
 
 ```text
 BilibiliLiveDelay/
-├── manifest.json                 # MV3 与权限
-├── service-worker.js             # 生命周期、授权、消息协调
-├── offscreen.html / offscreen.js  # 独立采集入口
-├── audio-engine.js / audio-graph.js
-├── av-engine.js / av-playback.js
-├── player-locator.js / element-picker.js / video-options.js
+├── manifest.json                   # MV3 清单与权限声明
+├── service-worker.js               # 会话协调、授权与生命周期管理
+├── offscreen.html / offscreen.js   # 后台采集与音视频处理入口
+├── audio-engine.js / audio-graph.js# 纯音频采集引擎与 Web Audio 延迟图
+├── av-engine.js / av-playback.js   # 音画采集引擎与播放页 MSE 缓冲控制
 ├── av-encoder.js / aac-priming.js / fragmented-mp4.js
-├── control.html / control.js / control.css
-├── viewer.html / viewer.js / viewer.css
-├── crop.html / crop.js / crop.css
-├── test/                         # 手动测量页面
-├── tests/                        # 聚焦行为测试
-└── docs/ARCHITECTURE.md           # 架构与 API 细节
+│                                   # WebCodecs 编码、时钟校准与 fMP4 封装
+├── player-locator.js / element-picker.js / video-options.js
+│                                   # 播放器只读定位、组件点选与画质/裁剪计算
+├── control.* / viewer.* / crop.*   # 工具栏面板、音画播放页、手动框选页
+├── error-display.* / release-update.js / shared.js
+│                                   # 错误码展示、版本更新检查与公共工具
+├── compatibility/                  # 浏览器兼容性自测页（GitHub Pages）
+├── download/                       # Cloudflare Pages 整合包分发服务
+├── scripts/                        # 静态检查、本地打包与发布说明脚本
+├── test/                           # 手动音视频延迟测量页面
+├── tests/                          # Node.js 自动化单元测试
+└── docs/                           # 架构说明、发布说明与资源文件
 ```
+
+### 打包与发版
+
+- **本地打包**（需要 Node.js 18+ 和 Chrome）：
+  ```bash
+  npm run package -- --key /path/to/private-key.pem
+  ```
+  产物输出到 `dist/`（含 `.crx`、`.zip` 和 `SHA256SUMS`），仅打包根目录下的扩展运行时文件，不含文档和测试。其他 Chrome 路径可通过 `CHROME_PATH` 环境变量指定。
+- **自动发布**：推送 `vX.Y.Z` 标签（须与 `manifest.json`、`package.json` 版本号一致）会触发 GitHub Actions 自动打包并发布 Release；如存在 `docs/releases/vX.Y.Z.md` 将自动用作发布说明。Release 发布后会通过 webhook 触发 Cloudflare Pages 校验并同步最新整合包。
+- **签名密钥**：GitHub Actions 通过 `CRX_PRIVATE_KEY`（RSA PEM 私钥）签名，确保每个版本的扩展 ID 保持一致。
+
+更多实现细节见 [架构说明](docs/ARCHITECTURE.md)，测试方法与实测数据见 [测试指南](TESTING.md)。
 
 ## 参与贡献
 
-欢迎 [提交 Issue](https://github.com/Aurxs/BilibiliLiveDelay/issues) 或 Pull Request。报告问题时请附上浏览器名称与版本、操作系统、模式、画质、目标延迟及面板错误。
+欢迎提交 [Issue](https://github.com/Aurxs/BilibiliLiveDelay/issues) 或 Pull Request。反馈问题时，建议附上：浏览器与版本号、操作系统、使用模式、画质档位、目标延迟，以及面板里显示的**错误码**或截图。
 
-改动请保持播放器定位只读，不引入源播放器控制或直播请求拦截，并只验证相关行为。
-
-下一步优先做：完整比赛耐久与资源观察、最终音画同步测量、输出设备切换验证；之后考虑站点设置、快捷键和用户触发的诊断导出。
+提交改动请保持以下底线：
+- 保持页面定位逻辑**完全只读**，不操控源播放器，不拦截直播请求；
+- 提交前确保 `npm run check` 和 `npm test` 通过。
 
 ## License
 
-[MIT](LICENSE) © Aurxs。欢迎使用、修改与贡献。
+[MIT](LICENSE) © Aurxs

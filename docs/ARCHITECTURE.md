@@ -1,138 +1,168 @@
-# 架构与运行机制
+# 架构与实现说明
 
-面向维护者的实现说明。安装与快速使用见 [项目首页](../README.md)。
+面向开发者与维护者的技术文档。用户安装与日常使用请看 [README.md](../README.md)，测试方法与实测记录请看 [TESTING.md](../TESTING.md)。
 
-## 音画采集、裁剪与编码
+## 1. 整体架构与进程分工
 
-Offscreen 获取标签页的音频轨和视频轨，在本地用 WebCodecs 编码为 AAC-LC 和 H.264 Baseline。视频处理器读取原始捕获帧，每帧按当前播放器坐标创建裁剪视图，编码器负责缩放到固定输出尺寸。整个标签页模式使用完整帧。轨道、帧和音频数据均由 Offscreen 管理。
+扩展基于 Chrome Manifest V3 构建，核心媒体处理全部在 **Offscreen Document** 中完成，与工具栏面板（Popup）和后台脚本（Service Worker）解耦：
 
-44100 Hz 和 48000 Hz 的单声道或立体声直接送入 AAC 编码器。其他采样率或声道布局通过 Web Audio 转为 48000 Hz 立体声。每个 AAC 包精确推进 1024 个采样。启动时在内存中编码、解码一个已知位置的脉冲，测量当前设备编码链路的前置采样，将同样的偏移应用于视频时间轴。视频时间取自捕获帧，两个处理器的起点通过文档单调时钟对齐。每个音频输入块都更新采集经过时间与实际采样数的差值，视频时间和播放页的直播时钟使用这一差值跟随音频。
+```mermaid
+flowchart LR
+    Popup["控制面板 (control.html)"] -->|指令 / 状态查询| SW["Service Worker (service-worker.js)"]
+    SW -->|创建文档 & 一次性流 ID| Offscreen["Offscreen Document (offscreen.js)"]
+    Tab["源直播标签页"] -->|tabCapture 音视频流| Offscreen
 
-封装器先发送含两个轨道描述的初始化段，随后按 125 毫秒的阈值在视频帧边界切分。两条轨道都有足够数据时生成 `moof` 和 `mdat`。每轨的 `tfdt` 使用 64 位解码时间，`trun` 数据偏移以本片 `moof` 为基准。整场累计字节数只用于面板平均码率。分片通过同源 BroadcastChannel 发送到一个播放页，MediaSource 将它们追加到同一时间轴。Service Worker 不转发媒体数据。
+    subgraph AudioPath["纯音频模式"]
+        Offscreen --> AudioGraph["Web Audio: DelayNode → GainNode"]
+        AudioGraph --> Speaker["系统音频输出"]
+    end
 
-运行环境需要支持轨道读取、WebCodecs H.264 编码、AAC 编解码和 MediaSource 的 MP4 播放。Chrome 116 是基础扩展 API 的最低版本，实际媒体能力由启动检查确定。
+    subgraph AVPath["音画模式"]
+        Offscreen --> Encoder["裁剪 + WebCodecs 编码 + fMP4 封装"]
+        Encoder -->|同源 BroadcastChannel| Viewer["延迟播放页 (viewer.html)"]
+        Viewer --> MSE["MediaSource / SourceBuffer"]
+        MSE --> AVOut["延迟画面与声音"]
+    end
+```
 
-采集范围可以选择：
+### 各模块职责
 
-- **自动识别播放器**优先选择直播主容器内的可见 video。B 站使用 `#live-player`，央视频使用 `.live-main-l-player`，企鹅体育使用 `#live-room-player`。腾讯体育比赛页从 `#live-box #liveIframe` 的同源文档中定位视频，并将画面边界映射到顶层视口。找不到容器时从页面选择最大可见视频。央视频、企鹅体育和腾讯体育按视频内容盒、原始尺寸以及 CSS 的 `object-fit` 和 `object-position` 计算实际画面边界。定位器观察视频元素尺寸、视频分辨率、滚动和元素替换。画面需完整显示在网页视口内，区域丢失或不完整会停止采集并提示重新启动。区域内的弹幕、控制条或其他遮挡仍会出现在输出里。跨域 iframe 内的播放器需用手动框选。
-- **点选网页组件**在顶层文档临时显示高亮层。点击后移除选择层，在扩展隔离环境保留选中元素。点击「开始延迟」时读取可见矩形，采集期间定期检查其位置和大小。元素完全离开视口、被移除或源页离开时结束本次采集。iframe 作为整体选择。
-- **手动框选**：先点击「框选当前网页的视频区域」，在扩展预览页拖出矩形，点击「使用这个区域」。回到源网页的插件面板点击开始。预览是当前标签页的一张本地截图，框选时尚未采集音画；截图只暂存于 session storage，保存或关闭选择页后清除。源网页滚动或窗口尺寸改变后要重新框选。手动区域只对当前标签页及 URL 生效。
-- **整个标签页**：保持原先的网页整体捕获方式。
+| 运行环境 | 主要文件 | 职责 |
+| --- | --- | --- |
+| **控制面板** | `control.*`, `error-display.*`, `release-update.js` | 用户交互入口、显示运行状态/统计/错误码、检查 GitHub 更新；关闭后不影响采集 |
+| **Service Worker** | `service-worker.js` | 协调会话生命周期、获取一次性 `tabCapture` 流 ID、管理 Offscreen 与播放页、注入定位/点选脚本；**不接触媒体数据，也不靠心跳保活** |
+| **Offscreen Document** | `offscreen.js`, `audio-engine.js`, `audio-graph.js`, `av-engine.js`, `av-encoder.js`, `aac-priming.js`, `fragmented-mp4.js` | 消费 `getUserMedia` 采集流，运行纯音频延迟图或音画裁剪/编码/封装管线 |
+| **扩展独立页** | `viewer.*`, `av-playback.js`, `crop.*` | 音画模式的延迟播放页（MSE 播放与缓冲控制）和手动框选页 |
+| **源页面隔离环境** | `player-locator.js`, `element-picker.js` | 在 `activeTab` 授权下临时注入：只读观测播放器边界，或渲染临时组件点选高亮层 |
 
-可选目标档位及视频目标码率：
+### 关键 MV3 约束与设计取舍
 
-| 档位 | 目标码率 |
-| --- | ---: |
-| 720p / 30fps | 4 Mbps |
-| 720p / 60fps | 6 Mbps |
-| 1080p / 30fps | 8 Mbps |
-| 1080p / 60fps | 10 Mbps |
+- **Offscreen 类型使用 `USER_MEDIA`**：不使用 `AUDIO_PLAYBACK`。后者在无音频输出 30 秒后会被 Chrome 自动回收，无法满足初始 30～150 秒静音缓冲场景。
+- **一次性流 ID 现用现取**：仅在 Offscreen 创建完成后调用 `chrome.tabCapture.getMediaStreamId({ targetTabId })`，不缓存、不重用、不设置 `consumerTabId`（这是 Chrome 116+ 在 Offscreen 中消费流 ID 的要求）。
+- **兼容 Chrome 116**：通过 `chrome.runtime.getContexts()` 检查 Offscreen 文档是否存在，不依赖较新版本才加入的 `offscreen.hasDocument()`。
+- **状态以 Offscreen 为准**：Service Worker 随时可能休眠重启；重启后直接向现有 Offscreen 查询真实会话状态，而不是凭本地缓存重建采集。
+- **原生 Popup**：清单配置了 `action.default_popup`，不注册 `action.onClicked`（两者在 Chrome 中互斥），也不弹窗创建独立控制窗口。
 
-实际视频码率取决于编码器和画面内容，面板根据实际输出字节统计平均值。音频目标码率为 128 kbps。1080p/60fps 使用 H.264 Level 4.2；各档位启动前检查录制与播放支持。裁剪前优先保留网页的原生像素密度（含 Retina），请求足够的整个标签页采样尺寸，最多 3840×2160；再把播放器区域缩至所选输出上限。除几个像素的 YUV 对齐误差外，初次输出不会把不足的区域像素放大来冒充更高分辨率；保持原宽高比，输出尺寸可能小于档位标称值。同一档位内输出尺寸固定。切换画质时，新档位从关键帧开始，初始化段和后续音画分片追加到原播放时间轴。
+---
 
-面板分别显示播放器源视频尺寸（可读时）、采集区域实际像素、输出视频尺寸、目标编码码率、已产出的编码数据平均速率及媒体缓存时长。数据平均按实际字节数与录制经过时间计算，包含音频及封装；初始分块尚未送达时会波动。播放帧率根据输出视频计数每约 3 秒计算，扣除 droppedVideoFrames，是短时播放统计，既不是读取 30/60 的设置值，也不代表原直播每秒有同样数量的不同画面。暂停时帧率显示为空。
+## 2. 纯音频链路
 
-**这里的 1080p 指输出像素尺寸，无法保证与原生 1080p 直播流同等清晰。**本方案采集浏览器渲染的画面再有损编码；源视频分辨率、播放器显示大小、Chrome 采样和重编码都会影响画质。更高码率可减少压缩损失，无法恢复已丢失的细节。1080p/60fps 的缓冲数据及 CPU/GPU、内存、耗电开销更高，75 秒缓冲在 20 Mbps 下仅视频数据就约 188 MB，实际总开销还包含解码与浏览器缓存。所有媒体 `src/currentTime` 写操作仅用于扩展自己的元素。
-
-播放缓冲以「延迟 + 6」秒为保留目标。媒体时间每前进约 1 秒即可清理旧数据，常规清理会保留播放位置之前至少 3 秒的数据。编码待发送队列与播放待追加队列按本次采集用过的最高档位的两倍视频目标给出约 12 秒编码数据的预算，低档分别保留 8/16 MiB 的最低上限，1080p/60 档约 29 MiB，队列硬上限 32 MiB；这是有界待处理队列，不是整个媒体缓冲。若另一条轨道或播放页落后，待封装和未确认接收的数据分别受限。遇到 Chrome 媒体配额时，回收已播放的历史（保留当前位置前 1.5 秒），保留原块重试；没有可回收数据仍失败则安全停止。更长延迟和高码率组合可能受浏览器配额限制，需要降低档位。这里的「配额」是 Chrome 的媒体缓存内存上限，不是账号额度或流量；其大小受浏览器与内存压力影响，无法保证一个固定数值。缓存满且无法回收时，面板会明确提示降低画质或缩短延迟。停止和错误清理关闭编解码器，取消轨道读取并等待既有资源释放任务，再销毁 Offscreen；新采集在旧清理完成后才取新的流 ID。超过上限、编码/解码错误、数据序号断裂或消费者长时间失去响应时安全停止并要求重启，不无限重试。浏览器媒体缓存本身还有开销及配额，不能仅凭码率估算总内存。
-
-音画模式按设定延迟定位播放。设定为 0.5 秒及以下时，定位余量随延迟从 150 毫秒线性收紧至 40 毫秒，恢复播放的余量从 250 毫秒收紧至 50 毫秒。**0 秒设置也存在基础延迟**，包含采集、编码、分片和设备开销。播放页「缓冲位置差」表示播放位置距已追加数据末尾的时间，端到端测量见 [验证记录](../TESTING.md)。调节以共享的单调时钟和播放时间为基准，避免编码分块不准时导致 −0.5 秒反而后退。增加延迟按差值倒计时，采集卡顿时仍可能需要等待可播放数据。恢复严重卡顿时会在扩展输出页做一次跳转校准。
-
-从纯音频进入对齐页时，Offscreen 开启音画采集，并用静音的 `DelayGraph` 同步预热音频缓冲。切回纯音频时，Service Worker 先静音播放页，Offscreen 关闭编码器和轨道读取器，将采集流和音频缓冲交给 `AudioEngine` 淡入。视频轨禁用并随会话保留，避免 Chrome 因停止视频轨而结束整个标签页采集。停止延迟时统一释放两条轨道。
-
-对 Mac 的 CPU/GPU、内存和耗电负担高于纯音频模式；原直播网页的后台行为、受保护内容、系统休眠、锁屏、页面丢弃及输出设备变化仍需要实机长时间验证。页面定位脚本只读位置和尺寸，没有播放器控制、网络拦截、服务器或录制文件。
-
-若启动时源标签页被 Chrome 的标签页/网站静音，音画输出页会继承该静音状态，避免工具绕过你的静音选择。需要听声音时，先取消源网站的 Chrome 静音，然后停止并重新启动延迟；这不修改网页播放器自身的静音或音量。
-
-
-## 架构与 Chrome API 约束
+对应文件：`audio-engine.js`、`audio-graph.js`。
 
 ```text
-点击工具栏 action（default_popup = control.html，获得 activeTab 授权）
-  → Popup 读取并固定当前标签页 ID，点击开始后向 Service Worker 发消息
-  → Service Worker 创建 / 找到 USER_MEDIA Offscreen Document
-  → getMediaStreamId({ targetTabId })
-  → 立即把单次使用的短期 ID 发给 Offscreen
-  → getUserMedia({ audio: { mandatory: { chromeMediaSource: 'tab', … } }, video: false })
-  → MediaStreamAudioSourceNode → DelayNode(最大 60 秒) → GainNode → 系统默认输出
+MediaStreamAudioSourceNode → DelayNode (max = 150s) → GainNode → AudioContext.destination
 ```
 
-Chrome 原生 tabCapture 在采集期间抑制该标签页的直接声音。因此只需输出延迟链路，无需改动网页静音状态。初始 delayTime 在连接输入前设定，避免启动时泄漏原声。停止先静音并断开输出，再停止全部 MediaStreamTrack、关闭 AudioContext 和 Offscreen；不会保留延迟尾音。
+- **天然抑制原声**：Chrome 原生 `tabCapture` 在采集期间会自动静音源标签页的直接输出，因此扩展无需修改网页 DOM 的 `muted` / `volume`，只需要输出延迟后的单路音频。
+- **防启动漏音**：在连接 `source` 之前就先设好初始 `delayTime`，避免启动瞬间漏出一截实时原声。
+- **不变调延迟调节**：调节只在完全静音窗口内移动读头，避免旧式渐变导致的升降调：
+  - **增加延迟**（如 30s → 35s）：先用 20 ms 淡出至静音，随后让 `delayTime` 以斜率 1 线性增长 5 秒（相当于把读头停在原地等待新缓冲积累），结束后淡入恢复。面板同步显示倒计时。
+  - **减少延迟**（如 35s → 30s）：淡出至静音后直接把 `delayTime` 跳到目标值，跳过中间约 5 秒缓冲，总过渡约 70 ms，以正常语速继续播放。
+- **固定内存占用**：音频缓冲完全由浏览器原生 `DelayNode` 环形缓冲区管理，没有 JS 样本队列，内存不随观看时长增长。立体声 float32 在 48 kHz 下每 60 秒约占 22 MiB（最大 150 秒约 55 MiB，另含浏览器额外开销）。
+- **异常恢复与清理**：
+  - 收到 `AudioContext` 的 `suspended` / `interrupted` 时，尝试自动 `resume`（每次事件最多 3 次，单次超时 2 秒），失败则安全停止。
+  - 停止时先立即将 `GainNode` 归零并断开连接（避免残留延迟尾音），再停止全部 `MediaStreamTrack`、关闭 `AudioContext` 并销毁 Offscreen。
 
-流 ID 在 Offscreen 创建完成后才生成，立刻消费，不缓存、不重用，也不设置 `consumerTabId`。Chrome 116+ 才支持 Service Worker 生成的 ID 在 Offscreen 内消费。仅使用 `runtime.getContexts()` 检查文档，以兼容 116，而不依赖较新版本才有的 `offscreen.hasDocument()`。
+---
 
-Offscreen 使用 **USER_MEDIA**，与官方 tabCapture 示例一致，它实际负责 `getUserMedia()` 流；不用有「无音频 30 秒后关闭」规则的 AUDIO_PLAYBACK 文档，避免初始 30～60 秒缓冲或静音时丢失采集。AudioContext、DelayNode 和本地健康检查均在 Offscreen；Service Worker 不处理样本、不维持心跳，休眠不影响音频。Popup 只发消息；关闭面板不触发停止。Worker 重启后从现有 Offscreen 查询真实状态，而不是根据缓存重建采集。配置 default_popup 后没有注册 action.onClicked，避免 Chrome 不触发该事件造成失效。
+## 3. 音画链路
 
-权限为 `activeTab`、`tabCapture`、`offscreen`、`storage`、`scripting`。新增 scripting 仅配合点击图标时的 activeTab 授权，显示并移除临时组件选择层、读取区域几何信息及卸载定位观察器。扩展不调用源播放器 play/pause/load，不读取直播地址、不发起站点网络请求。没有持久站点访问权限、自动 content_scripts、tabs 权限、网络拦截、遥测或录音文件。打开面板时可通过 GitHub 的公开 Releases API 检查更新，结果缓存在本地。`chrome.tabs` 基础操作不要求 tabs 权限。Popup 由 Chrome 原生 action 管理，Offscreen 通过 `runtime.getContexts()` 查找。本地 storage 保存目标延迟、模式及视频选择；session 保存会话状态、手动区域，以及框选期间的一张临时截图。不存储音视频流 ID 或直播媒体数据。
+对应文件：`av-engine.js`、`av-encoder.js`、`aac-priming.js`、`fragmented-mp4.js`、`av-playback.js`、`video-options.js`。
 
-## B 站兼容性边界
+### 3.1 采集、裁剪与编码
 
-本扩展是通用标签页音画工具，可用于 B 站、YouTube Live 等。它仅只读定位原网站播放器，不改动 `video` / `audio` DOM，不修改 `src`、`currentTime`、`playbackRate`、`crossOrigin`，不控制播放器、不暂停画面、不重新加载网页，也不代理或修改直播请求。
+1. Offscreen 通过 `tabCapture` 同时获取音频轨与视频轨，并用 `MediaStreamTrackProcessor` 读取原始帧。
+2. **裁剪与缩放**：视频处理器按当前定位坐标（`cropPixels`）对每帧创建裁剪视图，再由 WebCodecs `VideoEncoder` 编码并缩放到固定输出尺寸（整个标签页模式使用完整帧）。
+3. **编解码格式**：视频采用 H.264 Baseline（`avc1.420028` / 1080p60 为 Level 4.2 `avc1.42002a`），音频采用 128 kbps AAC-LC（`mp4a.40.2`）。
+4. **音频采样率处理**：44.1 kHz / 48 kHz 的单声道或立体声直接送入 `AudioEncoder`；其他采样率或声道布局先通过 Web Audio 规范化为 48 kHz 立体声。
 
-播放器临时卡顿、静音或切线路时，保持同一个标签页捕获流和音频图。没有根据「无声」判定采集失败的逻辑，因为解说停顿也是正常情况。只有真实 track `mute` / `unmute` 更新中断状态；track `ended` 或 Chrome 捕获结束才终止采集。已有缓冲会继续输出，输入恢复的声音仍按设定延迟到达。
+### 3.2 音画同步与时钟校准
 
-从扩展的代码路径看，没有主动触发此前「转圈 / 反复切线路」的播放器控制和请求操作。已在 B 站 33989 直播间运行约 5 分钟，视频持续播放，无等待/重载事件；真实输入/输出包络测得约 30 秒信号延迟，详细范围见 [TESTING.md](../TESTING.md)。**不能据此保证 B 站在所有 Chrome、直播间和设备组合上都兼容**；强制线路切换与整场观看仍需实测。如果直播出现异常，先停止扩展比较网页状态，再检查其他扩展。插件出错时会释放采集并提示重新启动，不会无限重新拉流或采集。
+- **音频采样作为主时钟**：每个 AAC 包精确推进 1024 个采样（`CaptureClock`）。音频输入块不断更新“采集经过时间”与“实际采样时间”的偏差，视频时间戳和播放页的直播时钟都跟随这一偏差修正，避免设备时钟轻微漂移导致长时间观看后音画失步。
+- **AAC 前置采样校准（`aac-priming.js`）**：启动时在内存中对一个已知位置的脉冲执行一次编码 + 解码，实测当前设备 AAC 链路的前置编码延迟，并将相同偏移施加到视频时间轴。
 
-## 延迟调节与技术限制
+### 3.3 fMP4 封装与传输
 
-- 初次启动需要等待设定延迟才能听见捕获后的第一段声音；没有历史音频可提前填充。
-- 0.1 秒是**设置步进**。UI 的目标数字和缓冲倒计时不是端到端实测结果。实际输出还包含 Chrome 采集、音频处理块、系统/设备延迟，蓝牙耳机通常会再增加延迟。
-- **增加延迟：暂停输出、继续缓存、自动恢复。** 例如 30 → 35 秒，先约 20 ms 淡出，静音期间将读取位置保持不动，等额外 5 秒音频积累后，以正常速度继续播放；淡出、稳定余量和淡入总计约 60 ms。面板显示暂停倒计时。没有暂停网页视频、采集流或 AudioContext，初始 60 秒缓冲仍受固定容量管理。
-- **减少延迟：从已有缓冲向前跳转。** 例如 35 → 30 秒，会短暂淡出后跳过约 5 秒内容，约 70 ms 内恢复正常速度输出，不使用加速追赶。暂停中调回较小数值会取消原倒计时并按新的目标恢复。
-- 调整时只在完全静音期间移动或跳转读头，避免旧版可听见的升降调。短暂停顿、淡入淡出及减少延迟造成的内容跳过仍然存在。频繁操作会重新安排当前暂停；初次缓冲尚未填满时，还需等待可用音频。始终只有一个输出链路，不混合两份解说。
-- 停止会丢弃全部缓冲，直接恢复当前直播声音，因此会跳到直播当前时刻；重新启动要再次等待缓冲。
-- 60 秒立体声 float32 缓冲在 48 kHz 下约 22 MiB（44.1 kHz 下约 20 MiB），另有浏览器开销；内存不会随着观看时长增长。纯音频模式没有 JS 样本队列、MediaRecorder 或逐段追加音频。
-- 暂时的 AudioContext `suspended` / `interrupted` 会尝试 resume，每次事件最多 3 次，各有 2 秒超时；失败就停止并恢复原声。系统默认音频设备变化交给 Chrome/Web Audio 的默认输出路由处理，收到 `devicechange` 时提示。设备事件可能受浏览器权限限制；没有无声检测，不保证发现所有设备问题。
-- 系统睡眠、Chrome 退出/更新、扩展重载/禁用、内存回收或标签页丢弃会影响采集。浏览器重启不自动采集。建议观看时保持 Mac 唤醒、避免主动丢弃直播标签页。
-- tabCapture 通常可跨刷新/导航保留；刷新不会主动重启采集，缓冲里可能仍有刷新前音频。如果 Chrome 结束流，安全释放并要求重新启动。跨来源导航后 activeTab 授权可能过期，再次启动须在新网页点击图标。
-- 只处理 Chrome 对指定标签页输出的声音/画面；DRM、浏览器内部页面等受 Chrome 采集限制。Safari 和未选择的 Chrome 标签页不在采集范围内。
+- 封装器（`fragmented-mp4.js`）先发送包含音视频双轨描述的初始化段（init segment），随后按 **125 ms** 阈值在视频帧边界切分媒体段（`moof` + `mdat`）。
+- 每轨 `tfdt` 使用 64 位解码时间，支持数小时连续播放不溢出；`trun` 数据偏移以当前片 `moof` 为基准。
+- 分片通过扩展同源的 `BroadcastChannel`（`live-audio-sync-av-<sessionId>`）直接发往播放页，由 `MediaSource` / `SourceBuffer` 追加到同一时间轴，**不经过 Service Worker 中转**。
 
-## 验证与开发
+### 3.4 画质档位、Retina 采样与缩放
 
-Node.js 18+ 可运行无需安装依赖的快速检查：
+| 档位 | 目标分辨率 / 帧率 | 视频目标码率 | H.264 Level |
+| --- | --- | ---: | --- |
+| `720p30`（默认） | 1280 × 720 / 30fps | 4 Mbps | 4.0 (`28`) |
+| `720p60` | 1280 × 720 / 60fps | 6 Mbps | 4.0 (`28`) |
+| `1080p30` | 1920 × 1080 / 30fps | 8 Mbps | 4.0 (`28`) |
+| `1080p60` | 1920 × 1080 / 60fps | 10 Mbps | 4.2 (`2a`) |
 
-```bash
-cd BilibiliLiveDelay
-npm test
-npm run check
-```
+- **Retina 原生像素保留**：裁剪前按选区在视口中的比例与 `devicePixelRatio` 计算整个标签页的采样尺寸（上限 3840 × 2160），避免把整页先压到 720p/1080p 再裁导致小播放器模糊。
+- **不虚假放大**：小尺寸选区保持原宽高比和实际像素（允许 YUV 对齐带来的极小误差），不会强行放大冒充 1080p。
+- **无缝切换画质**：运行中切换档位时，新编码器从关键帧开始，输出新的初始化段和后续分片并继续追加到原播放时间轴，已有缓冲无缝衔接。
+- **播放帧率统计**：面板显示的帧率根据 `video` 播放帧计数每约 3 秒计算一次（扣除丢帧），反映的是短时实际渲染帧率而非设定上限。
 
-已执行的结果和精确范围见 [TESTING.md](../TESTING.md)。模拟流测试不等价于 B 站真实直播验证；OfflineAudioContext 信号测量也不等价于扬声器端到端测量。
+### 3.5 缓冲管理、有界队列与配额回收
 
-手动测量测试音：
+- **常规清理**：播放缓冲以「当前延迟 + 6 秒」为保留目标，媒体时间每前进约 1 秒触发一次清理，保留当前播放位置前至少 3 秒的历史数据。
+- **有界待处理队列**：编码待发送队列与播放待追加队列按本次会话最高档位的 **2 倍视频目标码率 × 12 秒** 计算预算（待发送 8～32 MiB，待追加 16～32 MiB），防止编码积压或消费停滞导致内存无限增长。
+- **Chrome 媒体配额处理**：遇到 `QuotaExceededError` 时，主动回收已播放历史（仅保留当前位置前 1.5 秒）并用原分片重试；若无历史可回收仍失败，则安全停止并提示降低画质或缩短延迟。
+- **低延迟定位**：设定延迟 ≤ 0.5 秒时，定位余量线性收紧（最低 40 ms），恢复播放余量收紧至 50 ms；0 秒设置仍会存在采集、编码、封装与输出设备带来的固有延迟。
+- **静音继承**：启动时如果源标签页处于 Chrome 标签页/网站静音状态，新建的音画播放页会继承静音，避免绕过用户的浏览器静音设置。
 
-1. 在 Chrome 打开本地 `test/audio-test.html`。本地 file URL 捕获需要到扩展详情中开启「允许访问文件网址」。此许可只为本地测试，B 站使用不需要。
-2. 点击「启动测试音」；每 8 秒发一个主提示音，并跟随 1～16 个短音标记编号。
-3. 在同一测试标签页点击扩展图标，设定要测的值，点击开始延迟，等待初始缓冲结束。
-4. 声音编号可能落后于屏幕显示；选择**实际听到的编号**，点击「我听到了」，记录源音频时钟与听到时刻之差。编号 128 秒重复一次，仅适用于当前 0～60 秒延迟及正常反应时间。
-5. 人工反应会污染测量。建议手机同时录制屏幕时间标记与扬声器输出，用波形和画面读数对齐；测量蓝牙耳机需额外说明设备。
-6. 分别验证 0、1、10、30、60 秒；记录**目标值与实测值两列**，不要将设置值直接写成测试结果。
+---
 
-浏览器信号测量页通过 ES Module 导入实际的 DelayGraph，若 file URL 阻止模块加载，可仅为开发启动本机静态服务器：
+## 4. 纯音频与音画对齐无缝切换
 
-```bash
-python3 -m http.server 8765 --bind 127.0.0.1
-# Chrome 打开 http://127.0.0.1:8765/test/offline-audio.html
-```
+从 v1.7.0 起，纯音频模式支持临时切到音画播放页看画面对表，调准后再切回纯音频：
 
-这不是扩展运行依赖。测试页用 8 kHz 的 OfflineAudioContext 渲染已知输入脉冲，通过输出样本索引计算延迟，分辨率 0.125 ms。真实流用系统采样率，不强制 8 kHz。
+1. **进入对齐页**：Offscreen 启动音画采集与编码，同时在后台创建一个**静音的 `DelayGraph`** 并行预热纯音频缓冲。
+2. **切回纯音频**：
+   - Service Worker 先将播放页静音并关闭；
+   - Offscreen 停掉编码器与轨道读取器，把现有采集流和已经预热好的 `DelayGraph` 移交给 `AudioEngine` 淡入接管；
+   - 视频轨仅设为 `enabled = false` 并随会话保留（如果直接 `stop()` 视频轨，Chrome 会终止整个 `tabCapture` 会话）；
+   - 最终用户点击「停止延迟」时，再统一释放音频轨与视频轨。
 
-发生错误时，先在面板查看中文信息。开发调试可在 `chrome://extensions` 查看 Service Worker / Offscreen 控制台。调试器附着会改变 Worker 的休眠行为，验证自然休眠时应关闭 DevTools。不要在运行中删除本地源码目录。
+---
 
-本地音画测试：打开 `test/av-test.html`，点击启动时间标记与短音，再从该标签页的插件面板开始音画延迟。顶部二进制条和大字秒数使用源音频时钟，每秒闪光与短音同步。比较当前源时间与播放页中捕获的源时间，分别记录目标和实测延迟；物理同步建议手机同时录制时间码画面和扬声器短音。浏览器内部测量及编码方案变化的记录见 [TESTING.md](../TESTING.md)。
+## 5. 采集范围与只读定位边界
 
+对应文件：`player-locator.js`、`element-picker.js`、`crop.js`。
 
-## 官方依据
+### 四种采集模式
 
-- [Chrome tabCapture](https://developer.chrome.com/docs/extensions/reference/api/tabCapture)：用户调用扩展后采集、原声抑制、Chrome 116+ 的 ID 使用范围与单次短期有效性。
-- [Chrome 音频捕获示例](https://developer.chrome.com/docs/extensions/how-to/web-platform/screen-capture)：Service Worker + USER_MEDIA Offscreen 架构。
-- [Chrome Offscreen](https://developer.chrome.com/docs/extensions/reference/api/offscreen)：仅 runtime API、文档生命周期与 AUDIO_PLAYBACK 静音超时。
-- [Chrome action](https://developer.chrome.com/docs/extensions/reference/api/action)：default_popup 与 onClicked 的互斥行为。
-- [MDN MediaSource](https://developer.mozilla.org/en-US/docs/Web/API/MediaSource)：连续媒体缓冲与统一音画播放。
-- [MediaStream Recording 规范](https://www.w3.org/TR/mediastream-recording/)：分块需要保持连续数据，单块不保证独立播放。
-- [MDN createDelay](https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext/createDelay)：最大延迟需显式指定，默认 delayTime 为 0。
-- [Web Audio 规范](https://www.w3.org/TR/webaudio/)：DelayNode、AudioParam 和音频时钟行为。
+| 模式 | 实现方式 | 失效/重选条件 |
+| --- | --- | --- |
+| **自动识别播放器** | 优先匹配站点主容器内的可见 `<video>`：B 站 `#live-player`、央视频 `.live-main-l-player`、企鹅体育 `#live-room-player`、腾讯体育 `#live-box #liveIframe`（同源文档映射坐标）；其他站点取最大可见 `<video>`。央视频/企鹅/腾讯会按 CSS `object-fit` 与 `object-position` 精算真实画面边界，剔除黑边/留白 | 播放器离开视口、被移除，或位于跨域 iframe 内 |
+| **点选网页组件** | 在顶层文档注入临时高亮层，支持 `↑` / `↓` 切换父子元素，点击后在扩展隔离环境保存元素引用；采集中定期读取其可见矩形 | 组件移出视口、被移除、页面刷新 |
+| **手动框选** | 截取当前标签页静态图暂存到 `chrome.storage.session`，在 `crop.html` 拖选矩形保存后立即删除截图；选区仅绑定当前标签页和 URL | 源网页滚动或窗口尺寸变化 |
+| **整个标签页** | 直接捕获完整视口，不裁剪 | — |
 
-文档核对日期：2026-10-10。
-- [WebCodecs](https://www.w3.org/TR/webcodecs/)
-- [Media Source 的 ISO BMFF 分片格式](https://www.w3.org/TR/mse-byte-stream-format-isobmff/)
+### 只读与隐私约束（由 `npm run check` 自动校验）
+
+- `player-locator.js` 严格只读：禁止写 `src` / `srcObject` / `currentTime` / `volume` / `muted` / `innerHTML` / `style`，禁止调用 `play` / `pause` / `load` / `fetch`。
+- 全项目禁止引入 `webRequest` / `declarativeNetRequest`、`createMediaElementSource`、`playbackRate`、`crossOrigin` 及 `host_permissions` / `content_scripts`。
+- **源播放器兼容性**：播放器临时卡顿、静音或切线路时，扩展保持同一个采集流不断开；没有“无声即判定失败”的逻辑（解说停顿属于正常现象），只有 `track.ended` 或 Chrome 主动结束采集才会终止会话。
+
+### 错误码规范
+
+运行时错误统一使用 `[模块前缀-三位数字]` 格式（例如 `[CORE-001]`、`[ENC-002]`、`[PLAY-003]`、`[LOC-006]`），第一行作为面板摘要，后续行折叠在「错误详情」中。`scripts/check.js` 会在检查时验证全项目错误码全局唯一，确保用户截图反馈能直接定位到具体代码位置。
+
+---
+
+## 6. 已知限制与参考资料
+
+### 运行边界
+
+- **采集范围限制**：仅支持 Chrome/Edge 普通网页标签页；DRM 受保护内容、浏览器内部页面（`chrome://` 等）受浏览器安全策略限制无法采集。
+- **系统状态变化**：系统休眠、锁屏、Chrome 内存回收（标签页丢弃）、扩展重载会中断采集，需手动重新启动。
+- **输出设备变化**：默认输出切换交给 Chrome/Web Audio 处理，触发 `devicechange` 时面板会给出提示；蓝牙耳机通常会带来约 300 ms 左右的额外设备延迟。
+- **跨导航行为**：`tabCapture` 通常可跨同页刷新保留，但跨源导航后 `activeTab` 授权可能失效，再次启动需在新页面点击插件图标。
+
+### 官方参考规范
+
+- [Chrome `tabCapture` API](https://developer.chrome.com/docs/extensions/reference/api/tabCapture)
+- [Chrome `offscreen` API](https://developer.chrome.com/docs/extensions/reference/api/offscreen) & [Screen/Audio Capture 架构示例](https://developer.chrome.com/docs/extensions/how-to/web-platform/screen-capture)
+- [Chrome `action` API](https://developer.chrome.com/docs/extensions/reference/api/action)
+- [Web Audio API 规范](https://www.w3.org/TR/webaudio/) & [MDN `createDelay`](https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext/createDelay)
+- [WebCodecs 规范](https://www.w3.org/TR/webcodecs/)
+- [MDN `MediaSource`](https://developer.mozilla.org/en-US/docs/Web/API/MediaSource) & [ISO BMFF Byte Stream Format](https://www.w3.org/TR/mse-byte-stream-format-isobmff/)
