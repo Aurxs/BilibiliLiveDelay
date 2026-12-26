@@ -5,10 +5,16 @@ import {
 } from "./shared.js";
 import { elementPickerStatus } from "./element-picker.js";
 import { videoOptions } from "./video-options.js";
+import { isBiliRoom, biliPlacement } from "./bili-room.js";
 import { checkForUpdate } from "./release-update.js";
 
 const $ = id => document.getElementById(id);
+// In an unpacked install Chrome can serve new popup files while the registered
+// manifest and service worker still describe a previous build.
+const inlineRegistered = chrome.runtime.getManifest().web_accessible_resources
+  ?.some(rule => rule.resources.includes("bili-inline.js"));
 const modeButtons = document.querySelectorAll("#mode button[data-mode]");
+const placementButtons = document.querySelectorAll("#bili-placement button[data-placement]");
 const rangeButtons = document.querySelectorAll(".range-switch button[data-range]");
 const stepButtons = document.querySelectorAll(".fine-controls button[data-step]");
 const labels = { idle: "未启动", capturing: "正在捕获", running: "正常运行", interrupted: "捕获中断", error: "发生错误" };
@@ -86,6 +92,16 @@ function render(next = state) {
   const options = videoOptions(state);
   const range = effectiveDelayRange(savedRange, currentDelay);
   $("video-settings").hidden = !av;
+  const bili = av && isBiliRoom(selectedTab?.url) && (!state.active || state.tabId === selectedTab.id) && !state.alignAudio;
+  const stale = !state.active && bili && (!inlineRegistered || state.inlineRegion !== "player");
+  $("reload-extension").hidden = !stale;
+  if (stale) $("start").disabled = true;
+  $("bili-field").hidden = !bili || options.region !== "player";
+  const placement = state.active ? (state.inline ? "inline" : "tab") : biliPlacement(state.biliPlacement);
+  for (const button of placementButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.placement === placement));
+    button.disabled = busy || state.active || stale;
+  }
   $("quality").value = options.quality;
   $("region").value = options.region;
   $("quality").disabled = $("region").disabled = busy || state.active;
@@ -220,6 +236,9 @@ async function flushDelay() {
 }
 
 $("start").addEventListener("click", () => void command("START"));
+$("reload-extension").addEventListener("click", async () => {
+  if (!busy && !state.active && !(await send("STATE")).active) chrome.runtime.reload();
+});
 $("stop").addEventListener("click", () => void command("STOP"));
 $("align-in-viewer").addEventListener("click", () => void command("ALIGN_IN_VIEWER"));
 $("switch-audio").addEventListener("click", () => void command("SWITCH_TO_AUDIO"));
@@ -227,6 +246,21 @@ $("open-viewer").addEventListener("click", () => void command("OPEN_VIEWER"));
 $("pick-region").addEventListener("click", () => {
   if ($("region").value !== "element") return void command("CROP_PICKER");
   void command(pickerStatus?.picking ? "CANCEL_ELEMENT_PICKER" : "ELEMENT_PICKER");
+});
+for (const button of placementButtons) button.addEventListener("click", async () => {
+  const placement = button.dataset.placement;
+  if (busy || state.active || $("bili-field").hidden || placement === biliPlacement(state.biliPlacement)) return;
+  busy = true;
+  uiError = "";
+  const previous = state.biliPlacement;
+  render({ ...state, biliPlacement: placement });
+  try {
+    render(await send("BILI_PLACEMENT", { placement }));
+  } catch (error) {
+    state.biliPlacement = previous;
+    uiError = errorText(error, "[UI-009] 播放位置未保存。");
+  }
+  finally { busy = false; render(); }
 });
 for (const id of ["quality", "region"]) $(id).addEventListener("change", async () => {
   if (busy || state.active) return;

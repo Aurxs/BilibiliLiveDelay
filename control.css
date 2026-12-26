@@ -69,7 +69,8 @@ select:disabled { opacity: .55; cursor: default; }
 .toolbar-popup .mode-row { margin:4px 2px 8px; }
 .toolbar-popup .viewer-link { margin-top:4px; }
 .video-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.video-fields label { font-size:11px; color:#747983; }
+#bili-field { margin: 10px 0 0; }
+.video-fields label { min-width: 0; font-size:11px; color:#747983; }
 .video-fields select { display:block; width:100%; margin-top:4px; font-size:12px; }
 #video-settings .footnote { margin:6px 0 0; }
 #pick-region { margin-top:8px; }

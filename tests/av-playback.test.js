@@ -232,3 +232,50 @@ test('high bitrate fragments retain bounded queues; quota recovery retries the s
   assert.equal(full.player.closed, true);
   assert.match(full.error(), /缓存已达到内存上限/);
 });
+
+test("holding a paused inline source keeps its delayed frame even while settings change", async () => {
+  const f = fixture();
+  f.player.held = true;
+  f.video.pause();
+  f.player.setDelay(2);
+  f.head(50);
+  f.player.tick();
+  await f.player.play(true);
+  assert.equal(f.video.paused, true);
+  assert.equal(f.video.currentTime, 10);
+  f.player.close();
+});
+
+test("a viewer pause keeps appending and resumes at the configured delay without another startup", async () => {
+  const f = fixture();
+  f.player.setUserPaused(true);
+  assert.equal(f.video.paused, true);
+  f.head(70);
+  f.player.tick();
+  assert.equal(f.video.currentTime, 10);
+  assert.equal(f.status().userPaused, true);
+  assert.deepEqual(f.removed(), [0, 34]);
+  f.start(34);
+  f.player.setUserPaused(false);
+  assert.equal(f.video.currentTime, 40);
+  assert.equal(f.video.paused, false);
+  assert.equal(f.status().bufferRemaining, 0);
+  assert.equal(f.status().userPaused, false);
+  f.player.close();
+});
+
+test("pause during initial fill does not play early or throw away buffered media", () => {
+  const f = fixture();
+  f.player.started = false;
+  f.video.currentTime = 0;
+  f.head(5);
+  f.player.setUserPaused(true);
+  f.head(32); f.player.tick();
+  assert.equal(f.video.paused, true);
+  assert.equal(f.player.started, false);
+  f.player.setDelay(20);
+  f.player.setUserPaused(false);
+  assert.equal(f.video.currentTime, 12);
+  assert.equal(f.video.paused, false);
+  f.player.close();
+});

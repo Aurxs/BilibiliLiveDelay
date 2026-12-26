@@ -6,6 +6,11 @@
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "tabCapture", "offscreen", "storage", "scripting"],
   "background": { "service_worker": "service-worker.js", "type": "module" },
+  "web_accessible_resources": [{
+    "matches": ["https://live.bilibili.com/*"],
+    "resources": ["bili-inline.js", "bili-controls.js", "bili-danmaku.js", "bili-room.js", "shared.js", "av-playback.js",
+      "av-encoder.js", "aac-priming.js", "fragmented-mp4.js", "video-options.js"]
+  }],
   "action": {
     "default_title": "Live Audio Sync · 调整直播音画延迟",
     "default_popup": "control.html"

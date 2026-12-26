@@ -4,13 +4,16 @@
 
 ## 1. 整体架构与进程分工
 
-扩展基于 Chrome Manifest V3 构建，核心媒体处理全部在 **Offscreen Document** 中完成，与工具栏面板（Popup）和后台脚本（Service Worker）解耦：
+扩展基于 Chrome Manifest V3 构建，纯音频和独立播放页的采集在 **Offscreen Document** 中运行，B 站原位播放在直播间的扩展隔离环境内运行。两条链路均独立于工具栏面板（Popup）和后台脚本（Service Worker）。
 
 ```mermaid
 flowchart LR
     Popup["控制面板 (control.html)"] -->|指令 / 状态查询| SW["Service Worker (service-worker.js)"]
     SW -->|创建文档 & 一次性流 ID| Offscreen["Offscreen Document (offscreen.js)"]
     Tab["源直播标签页"] -->|tabCapture 音视频流| Offscreen
+
+    Tab -->|B 站原位模式 · video.captureStream| Inline["隔离脚本 · 编码和 MSE 播放"]
+    Inline --> Overlay["原画面上层 + 同步弹幕 + 下方调节条"]
 
     subgraph AudioPath["纯音频模式"]
         Offscreen --> AudioGraph["Web Audio: DelayNode → GainNode"]
@@ -34,13 +37,14 @@ flowchart LR
 | **Offscreen Document** | `offscreen.js`, `audio-engine.js`, `audio-graph.js`, `av-engine.js`, `av-encoder.js`, `aac-priming.js`, `fragmented-mp4.js` | 消费 `getUserMedia` 采集流，运行纯音频延迟图或音画裁剪/编码/封装管线 |
 | **扩展独立页** | `viewer.*`, `av-playback.js`, `crop.*` | 音画模式的延迟播放页（MSE 播放与缓冲控制）和手动框选页 |
 | **源页面隔离环境** | `player-locator.js`, `element-picker.js` | 在 `activeTab` 授权下临时注入：只读观测播放器边界，或渲染临时组件点选高亮层 |
+| **B 站原位播放** | `bili-room.js`, `bili-inline.js`, `bili-controls.js`, `bili-danmaku.js` | 根据直播间地址按需加载，管理视频元素采集、播放器下方控件和弹幕时间轴 |
 
 ### 关键 MV3 约束与设计取舍
 
 - **Offscreen 类型使用 `USER_MEDIA`**：不使用 `AUDIO_PLAYBACK`。后者在无音频输出 30 秒后会被 Chrome 自动回收，无法满足初始 30～150 秒静音缓冲场景。
 - **一次性流 ID 现用现取**：仅在 Offscreen 创建完成后调用 `chrome.tabCapture.getMediaStreamId({ targetTabId })`，不缓存、不重用、不设置 `consumerTabId`（这是 Chrome 116+ 在 Offscreen 中消费流 ID 的要求）。
 - **兼容 Chrome 116**：通过 `chrome.runtime.getContexts()` 检查 Offscreen 文档是否存在，不依赖较新版本才加入的 `offscreen.hasDocument()`。
-- **状态以 Offscreen 为准**：Service Worker 随时可能休眠重启；重启后直接向现有 Offscreen 查询真实会话状态，而不是凭本地缓存重建采集。
+- **标签页采集状态以 Offscreen 为准**：Service Worker 随时可能休眠重启；重启后直接向现有 Offscreen 查询真实会话状态，而不是凭本地缓存重建采集。
 - **原生 Popup**：清单配置了 `action.default_popup`，不注册 `action.onClicked`（两者在 Chrome 中互斥），也不弹窗创建独立控制窗口。
 
 ---
@@ -111,6 +115,18 @@ MediaStreamAudioSourceNode → DelayNode (max = 150s) → GainNode → AudioCont
 
 ---
 
+### 3.6 B 站原位播放
+
+在 `https://live.bilibili.com` 下的数字直播间、同源 `/blanc/` 内嵌房间和活动模板中，仅当「音画一起」选用「自动识别播放器」时显示位置切换条。默认使用原位播放。点选组件、手动框选和整个标签页始终使用独立播放页，保留之前的播放位置偏好。扩展只在启动后通过 `activeTab` 和 `scripting` 加载模块，资源声明限制为 B 站直播域。没有常驻注入或额外站点权限。
+
+- 输入取自 `#live-player video` 的 `captureStream()`，避免再次录入延迟画面和声音。读一个音频帧确定采样率和声道数，复用 WebCodecs、fMP4 和 MSE。macOS 的原位模式先在请求硬件加速的编码器上写入一帧空白测试数据，等待输出后再接入音视频时间轴。仅保留初始化描述，首个真实视频帧强制为关键帧。预热不支持、失败或超时则尝试软件编码。播放器解码仍由 Chrome 选择。源音量暂设为零，延迟视频继承用户的静音与音量操作，停止时恢复音量。
+- 在原生视频和弹幕之间挂载不接收鼠标的画面层。调节条使用独立 Shadow DOM，正常模式跟随播放器列宽，网页全屏和浏览器全屏随鼠标显示。原生暂停按钮和非输入区的空格键只暂停延迟输出。暂停时保存一帧用于展示，继续回收播放时间轴上超过保留窗口的数据。恢复时按目标延迟定位，清理过期特效。实际源流被中断或换源时，重新接入并建立新的时间轴。
+- 原生弹幕节点会复用。观察其显示状态，将文本、样式和出现时刻加入有界队列。以延迟视频的 `currentTime` 为准显示，暂停时冻结动画，跳过已过期的弹幕。暂时隐藏聊天列表中新插入的消息，到时恢复，停止时撤销所有临时样式。扩展不传输或保存消息内容。独立播放页仍直接录制页面画面。
+- 单独观察直播间礼物动画容器。仅在本地回放非交互文本、样式和已解码的画布或视频帧，按媒体时钟展示、暂停和回收。最多保留 96 个效果，画布预算 36 MiB。动态画面按约 10 fps 降采样，预算不足时保留已有帧或丢弃特效。不操作置顶公告、礼物发送按钮或支付流程。
+- 原位模式不创建 Offscreen 或播放标签页。Service Worker 按标签页、顶层框架和会话 ID 校验消息，重启后用 `storage.session` 中的标识向隔离脚本查询状态。页面离开时清理轨道、编码器、监听器和临时 DOM。
+
+---
+
 ## 4. 纯音频与音画对齐无缝切换
 
 从 v1.7.0 起，纯音频模式支持临时切到音画播放页看画面对表，调准后再切回纯音频：
@@ -141,7 +157,7 @@ MediaStreamAudioSourceNode → DelayNode (max = 150s) → GainNode → AudioCont
 
 - `player-locator.js` 严格只读：禁止写 `src` / `srcObject` / `currentTime` / `volume` / `muted` / `innerHTML` / `style`，禁止调用 `play` / `pause` / `load` / `fetch`。
 - 全项目禁止引入 `webRequest` / `declarativeNetRequest`、`createMediaElementSource`、`playbackRate`、`crossOrigin` 及 `host_permissions` / `content_scripts`。
-- **源播放器兼容性**：播放器临时卡顿、静音或切线路时，扩展保持同一个采集流不断开；没有“无声即判定失败”的逻辑（解说停顿属于正常现象），只有 `track.ended` 或 Chrome 主动结束采集才会终止会话。
+- **标签页采集模式的源播放器兼容性**：播放器临时卡顿、静音或切线路时，扩展保持同一个采集流不断开；没有“无声即判定失败”的逻辑（解说停顿属于正常现象），只有 `track.ended` 或 Chrome 主动结束采集才会终止会话。
 
 ### 错误码规范
 

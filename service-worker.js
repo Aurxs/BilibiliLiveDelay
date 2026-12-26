@@ -1,5 +1,6 @@
 import { CHANNEL, DEFAULT_DELAY, formatBadgeDelay, normalizeDelay, normalizeMode, idleState, errorText, rethrowAt, withTimeout } from "./shared.js";
 import { videoOptions } from "./video-options.js";
+import { isBiliRoom, biliPlacement } from "./bili-room.js";
 import { cancelElementPicker, pickElement } from "./element-picker.js";
 import { locatePlayer, releaseLocator } from "./player-locator.js";
 
@@ -8,6 +9,7 @@ const CONTROL_URL = chrome.runtime.getURL("control.html");
 const CROP_URL = chrome.runtime.getURL("crop.html");
 let operations = Promise.resolve();
 let startingAV = null;
+let startingInline = null;
 
 // Serialize mutations; repeated action clicks cannot create parallel audio paths.
 function enqueue(operation) {
@@ -49,7 +51,43 @@ async function savedMode() {
   return normalizeMode((await chrome.storage.local.get("mode")).mode);
 }
 async function savedVideoOptions() {
-  return videoOptions((await chrome.storage.local.get("videoOptions")).videoOptions);
+  const { videoOptions: saved } = await chrome.storage.local.get("videoOptions");
+  return { ...videoOptions(saved), inlineRegion: "player",
+    biliPlacement: biliPlacement((await chrome.storage.local.get("biliPlacement")).biliPlacement) };
+}
+async function inlineMessage(state, type, data = {}) {
+  const reply = await chrome.tabs.sendMessage(state.tabId, {
+    channel: CHANNEL, target: "inline", sessionId: state.sessionId, type, ...data,
+  }, { frameId: 0 });
+  if (!reply?.ok || reply.state?.sessionId !== state.sessionId) throw new Error(reply?.error || "[SW-041] 原位播放已结束。");
+  return reply.state;
+}
+
+function inlineEnded(state, error) {
+  return { ...state, active: false, inline: false, phase: "interrupted", error, notice: "",
+    bufferRemaining: 0, pauseRemaining: 0 };
+}
+
+async function startInline(state) {
+  startingInline = { ...state, inline: true };
+  try {
+    await remember(startingInline);
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId: state.tabId, frameIds: [0] },
+      func: async function openBiliPlayer(initial) {
+        const { startBiliPlayer } = await import(chrome.runtime.getURL("bili-inline.js"));
+        return startBiliPlayer(initial);
+      },
+      args: [startingInline],
+    });
+    if (!injection?.result?.active || injection.result.sessionId !== state.sessionId) {
+      throw new Error(injection?.result?.error || "[SW-042] 无法启动原位播放，请试用独立标签页。");
+    }
+    return await remember(injection.result);
+  } catch (error) {
+    await inlineMessage(startingInline, "STOP").catch(() => {});
+    return remember({ ...inlineEnded(state, errorText(error, "[SW-043] 原位播放启动失败，请尝试独立标签页。")), phase: "error" });
+  } finally { startingInline = null; }
 }
 async function locate(tabId, sessionId, scope, manual) {
   const results = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] },
@@ -59,7 +97,7 @@ async function locate(tabId, sessionId, scope, manual) {
   return result;
 }
 async function removeLocator(state) {
-  if (!state?.sessionId || !Number.isInteger(state.tabId) || state.mode !== "av" || state.region === "tab") return;
+  if (!state?.sessionId || state.inline || !Number.isInteger(state.tabId) || state.mode !== "av" || state.region === "tab") return;
   await chrome.scripting.executeScript({ target: { tabId: state.tabId, frameIds: [0] },
     func: releaseLocator, args: [state.sessionId] }).catch(() => {});
 }
@@ -78,9 +116,14 @@ async function remember(state) {
 }
 
 async function readState() {
+  if (startingInline) return startingInline;
   const options = await savedVideoOptions();
   if (await hasOffscreen()) return { ...options, ...await engineMessage("STATE") };
   const { lastState } = await chrome.storage.session.get("lastState");
+  if (lastState?.active && lastState.inline) {
+    try { return await inlineMessage(lastState, "STATE"); }
+    catch { return inlineEnded(lastState, "[SW-044] 直播页面已关闭或刷新，请重新启动延迟。"); }
+  }
   if (lastState?.active) {
     return {
       ...options, ...lastState, active: false, phase: "interrupted", contextState: "closed",
@@ -88,7 +131,7 @@ async function readState() {
       error: "[SW-003] 后台音频引擎已关闭，采集已释放。请回到网页点击扩展图标重新启动。",
     };
   }
-  return { ...options, ...(lastState || { ...idleState(await savedDelay()), mode: await savedMode() }) };
+  return { ...(lastState || { ...idleState(await savedDelay()), mode: await savedMode() }), ...options };
 }
 
 async function closeOffscreen() {
@@ -149,6 +192,9 @@ async function start(tab, requestedMode) {
   const options = await savedVideoOptions();
   const starting = { ...idleState(delay), ...options, mode, active: true, phase: "capturing", tabId: target.id, tabTitle: target.title,
     sessionId: crypto.randomUUID(), viewerTabId: null };
+  if (mode === "av" && isBiliRoom(tab.url) && options.region === options.inlineRegion && options.biliPlacement === "inline") {
+    return startInline(starting);
+  }
   await remember(starting);
   try {
     let geometry = null;
@@ -187,6 +233,7 @@ async function start(tab, requestedMode) {
 
 async function stop() {
   const current = await readState().catch(() => idleState());
+  if (current.inline) await inlineMessage(current, "STOP");
   try {
     await closeViewer(current); // Remove A/V output before restoring source audio.
     if (await hasOffscreen()) await engineMessage("STOP", {}, current.mode === "av" ? 7000 : 5000);
@@ -237,10 +284,35 @@ async function cropPicker(message) {
 
 async function setDelay(value, sessionId) {
   const delay = normalizeDelay(value);
-  const useEngine = sessionId || await hasOffscreen();
-  const next = useEngine ? await engineMessage("DELAY", { delay, sessionId }) : { ...await readState(), delay };
+  const current = await readState();
+  const next = current.inline ? await inlineMessage(current, "DELAY", { delay })
+    : sessionId || await hasOffscreen() ? await engineMessage("DELAY", { delay, sessionId }) : { ...current, delay };
   await chrome.storage.local.set({ delay });
   return remember(next);
+}
+
+// Only the extension's isolated script in the active session's top document
+// can report changes or request the same controls offered by the popup.
+async function inlineCommand(message, sender) {
+  const { lastState } = await chrome.storage.session.get("lastState");
+  if (!lastState?.active || !lastState.inline || lastState.tabId !== sender.tab.id ||
+      lastState.sessionId !== message.sessionId) throw new Error("[SW-045] 此原位播放会话已结束。");
+  switch (message.type) {
+    case "INLINE_ENDED": return remember(inlineEnded(lastState, message.error));
+    case "INLINE_CHANGED": return remember(await readState());
+    case "STOP": return stop();
+    case "QUALITY": {
+      const next = await inlineMessage(lastState, "QUALITY", { quality: message.quality });
+      const { region } = await savedVideoOptions();
+      await chrome.storage.local.set({ videoOptions: { region, quality: next.quality } });
+      return remember(next);
+    }
+    case "DELAY": {
+      if (message.step === undefined) return setDelay(message.delay);
+      if (![-0.5, -0.1, 0.1, 0.5].includes(message.step)) throw new Error("[SW-046] 无效的原位微调步进。");
+      return setDelay(lastState.delay + message.step);
+    }
+  }
 }
 
 async function alignInViewer(tabId) {
@@ -350,12 +422,15 @@ async function viewerCommand(message, tabId) {
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || message?.channel !== CHANNEL || message.target !== "worker") return;
-  // Only our own packaged pages can command the worker.
+  // Check both the sender and the session before accepting page controls.
   const fromOffscreen = sender.url === OFFSCREEN_URL;
   const fromControl = sender.url === CONTROL_URL;
   const fromCrop = sender.url === CROP_URL || sender.url?.startsWith(`${CROP_URL}#`);
   let operation;
-  if (message.type === "OPEN_STARTING_VIEWER" && fromOffscreen) {
+  if (sender.tab && sender.frameId === 0 && isBiliRoom(sender.url) && message.sessionId &&
+      ["INLINE_CHANGED", "INLINE_ENDED", "DELAY", "QUALITY", "STOP"].includes(message.type)) {
+    operation = enqueue(() => inlineCommand(message, sender));
+  } else if (message.type === "OPEN_STARTING_VIEWER" && fromOffscreen) {
     // START already holds the command queue and is waiting for this reply.
     operation = openStartingViewer(message.sessionId);
   } else if (message.type === "ENGINE_CHANGED" && fromOffscreen) {
@@ -389,6 +464,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case "ALIGN_IN_VIEWER": operation = enqueue(() => alignInViewer(message.tabId)); break;
       case "SWITCH_TO_AUDIO": operation = enqueue(() => switchToAudio()); break;
       case "DELAY": operation = enqueue(() => setDelay(message.delay)); break;
+      case "BILI_PLACEMENT": operation = enqueue(async () => {
+        const state = await readState();
+        if (state.active) throw new Error("[SW-047] 请先停止延迟，再切换播放位置。");
+        const placement = biliPlacement(message.placement);
+        await chrome.storage.local.set({ biliPlacement: placement });
+        return remember({ ...state, biliPlacement: placement });
+      }); break;
       case "VIDEO_OPTIONS": operation = enqueue(async () => {
         const state = await readState();
         if (state.active) throw new Error("[SW-014] 请先停止延迟，再切换区域或画质。");
@@ -438,6 +520,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 async function interruptTab(tabId, reason) {
+  const { lastState } = await chrome.storage.session.get("lastState");
+  if (lastState?.inline && lastState.active) {
+    if (lastState.tabId === tabId) await remember(inlineEnded(lastState, reason));
+    return;
+  }
   const state = await readState();
   if (!state.active || (state.tabId !== tabId && state.viewerTabId !== tabId) || !(await hasOffscreen())) return;
   await removeLocator(state);
@@ -457,6 +544,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
 chrome.tabCapture.onStatusChanged.addListener(info => {
   if (info.status !== "stopped" && info.status !== "error") return;
   void enqueue(async () => {
+    if ((await chrome.storage.session.get("lastState")).lastState?.inline) return;
     // A late 'stopped' event from the previous session must not kill a new one.
     const captures = await chrome.tabCapture.getCapturedTabs();
     if (captures.some(capture => capture.tabId === info.tabId && ["active", "pending"].includes(capture.status))) return;

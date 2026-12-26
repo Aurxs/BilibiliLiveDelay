@@ -38,8 +38,15 @@
     </div>
     <section id="video-settings" class="card" aria-label="音画采集设置" hidden>
       <div class="video-fields">
-        <label>采集范围<select id="region"><option value="player">自动识别播放器</option><option value="element">点选网页组件</option><option value="manual">手动框选</option><option value="tab">整个标签页</option></select></label>
+        <label id="region-field">采集范围<select id="region"><option value="player">自动识别播放器</option><option value="element">点选网页组件</option><option value="manual">手动框选</option><option value="tab">整个标签页</option></select></label>
         <label>目标画质<select id="quality"><option value="720p30">720p / 30fps</option><option value="720p60">720p / 60fps</option><option value="1080p30">1080p / 30fps</option><option value="1080p60">1080p / 60fps</option></select></label>
+      </div>
+      <div id="bili-field" class="mode-row" hidden>
+        <span>播放位置</span>
+        <div id="bili-placement" class="segmented-switch" role="group" aria-label="播放位置">
+          <button type="button" data-placement="inline" aria-pressed="true" title="在直播间同步延迟音画、弹幕和聊天消息">原播放器位置</button>
+          <button type="button" data-placement="tab" aria-pressed="false">独立标签页</button>
+        </div>
       </div>
       <button id="pick-region" class="text-button" hidden>框选当前网页的视频区域</button>
       <p id="video-format" class="footnote" hidden></p>
@@ -64,6 +71,7 @@
       <p id="long-delay-hint" class="footnote hint" hidden>超过 60 秒建议使用 720p，避免超出浏览器缓存上限。</p>
     </section>
     <div id="error" class="error" role="alert" hidden></div>
+    <button id="reload-extension" class="text-button viewer-link" hidden>原位播放组件已更新，点击重新加载插件</button>
     <div class="actions"><button id="start" class="primary">开始延迟</button><button id="stop" class="secondary" disabled>停止延迟</button></div>
     <button id="align-in-viewer" class="text-button viewer-link" hidden>去音画延迟页对齐</button>
     <button id="switch-audio" class="text-button viewer-link" hidden>对齐完成，切回纯音频</button>

@@ -136,3 +136,75 @@ test('quality changes split fragments on keyframes and keep both track timelines
   assert.deepEqual(formats.map(mime => mime.includes('42002a')), [false, true, false]);
   assert.ok(nextTime[0] > 500000 && nextTime[1] > 24000);
 });
+
+test("after hardware rejection, element capture caps a 60 fps input at 30 and selects the supported fallback", async t => {
+  for (const name of ["VideoFrame", "VideoEncoder", "navigator"]) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original);
+      else delete globalThis[name];
+    });
+  }
+  Object.defineProperty(globalThis, "navigator", { value: { platform: "MacIntel" }, configurable: true });
+  globalThis.VideoFrame = class { close() {} };
+  for (const software of [true, false]) {
+    let config, count = 0;
+    globalThis.VideoEncoder = { isConfigSupported: async c => ({ supported: !c.hardwareAcceleration || (software && c.hardwareAcceleration === "prefer-software") }) };
+    const encoder = new AVEncoder({ elementCapture: true, preset: VIDEO_PRESETS["720p30"], onFormat() {} });
+    await encoder.prepareVideo({ width: 1280, height: 720 }, {});
+    assert.equal(encoder.video, undefined);
+    encoder.videoLead = 0;
+    encoder.clock.videoTime = t => t;
+    encoder.video = { configure: c => { config = c; }, encode: () => count++, encodeQueueSize: 0 };
+    for (let i = 0; i < 60; i++) await encoder.encodeVideo({
+      timestamp: Math.round(i * 1e6 / 60), visibleRect: { width: 1280, height: 720 },
+    });
+    assert.equal(count, 30);
+    assert.equal(config.hardwareAcceleration, software ? "prefer-software" : undefined);
+  }
+});
+
+test("the hardware probe is discarded and the first live frame starts with fresh clocks and a keyframe", async t => {
+  const original = { VideoEncoder: globalThis.VideoEncoder, VideoFrame: globalThis.VideoFrame };
+  t.after(() => Object.assign(globalThis, original));
+  const encoded = [], forwarded = [];
+  let closed = 0, fail = false;
+  globalThis.VideoFrame = class {
+    constructor(_, options) { this.timestamp = options.timestamp; }
+    close() { closed++; }
+  };
+  globalThis.VideoEncoder = class {
+    static async isConfigSupported() { return { supported: true }; }
+    constructor(callbacks) { this.callbacks = callbacks; this.encodeQueueSize = 0; }
+    configure(c) { this.config = c; }
+    encode(frame, options) {
+      encoded.push([frame.timestamp, options.keyFrame]);
+      this.callbacks.output({ timestamp: frame.timestamp }, { decoderConfig: { description: Uint8Array.of(1, 2, 3) } });
+    }
+    async flush() { if (fail) throw Error("busy"); }
+    close() { this.state = "closed"; }
+  };
+  const options = { elementCapture: true, preset: VIDEO_PRESETS["720p30"], onFormat() {} };
+  const encoder = new AVEncoder(options);
+  const callbacks = { output: chunk => forwarded.push(chunk.timestamp), error: assert.fail };
+  await encoder.prepareVideo({ width: 1920, height: 1080 }, callbacks);
+  assert.equal(encoder.video.config.hardwareAcceleration, "prefer-hardware");
+  assert.equal(encoder.video.config.width, 1280);
+  assert.equal(encoder.clock.audioFrames, 0);
+  assert.equal(encoder.sequence, 0);
+  assert.deepEqual(forwarded, []);
+  assert.deepEqual([...encoder.descriptions.video], [1, 2, 3]);
+  encoder.videoLead = 0;
+  encoder.clock.videoTime = t => t;
+  await encoder.encodeVideo({ timestamp: 13000, visibleRect: { width: 1920, height: 1080 } });
+  assert.deepEqual(encoded, [[0, true], [13000, true]]);
+  assert.deepEqual(forwarded, [13000]);
+  assert.equal(closed, 2);
+  await encoder.close();
+  fail = true;
+  const fallback = new AVEncoder(options);
+  await fallback.prepareVideo({}, callbacks);
+  assert.equal(fallback.acceleration, "prefer-software");
+  assert.equal(fallback.video, undefined);
+  assert.equal(fallback.warmup, null);
+});

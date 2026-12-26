@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>礼物特效延迟验证</title>
+<style>
+  body{font:16px/1.65 system-ui;background:#f4f6fa;color:#242b38;margin:5vh auto;padding:24px;max-width:720px}
+  main{background:white;padding:22px;border-radius:16px;border:1px solid #e1e7ee}
+  h1{font-size:22px;margin:0}
+  p{color:#626e80}
+  #result{font-weight:bold}
+  #result[data-ok=true]{color:#128660}
+  #result[data-ok=false]{color:#bd3441}
+  .gift-demo{position:absolute;animation:slide 2s linear both;background:#def3ff;color:#07639c;padding:6px 12px}
+  @keyframes slide {from{transform:translateX(60px)}to{transform:translateX(0)}}
+  #gift-screen-animation-vm{position:relative;min-height:44px}
+</style>
+<main>
+<h1>礼物特效延迟验证</h1>
+<p>本地模拟播放器和聊天栏，验证特效跟随媒体时钟。没有直播服务连接。</p>
+<div id="gift-screen-animation-vm"><div id="gift-animation-cntr"></div><div id="gift-animation-cntr2"><div class="gift-animation-mute"></div></div><div id="sc-animation-cntr">置顶公告示例</div></div>
+<div id="player-effect-vm"></div>
+<div id="gift-menu-vm"><button>礼物菜单示例</button></div>
+<ol id="checks"></ol>
+<div id="result" role="status">验证中</div>
+</main>
+<script type="module" src="./bili-effects.js"></script>
+</html>

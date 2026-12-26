@@ -3,8 +3,7 @@ import { MAX_DELAY, errorText, normalizeDelay } from "./shared.js";
 export const SAFETY_BUFFER = 0;
 export const RETAIN_SECONDS = MAX_DELAY + 15;
 
-// Every src/currentTime operation here belongs to OUR extension video element.
-// Source website elements are never accessed by the extension.
+// Every src/currentTime operation here belongs to the delayed output element.
 export class AVPlayback {
   constructor(video, { onStatus = () => {}, onError = () => {} } = {}) {
     this.video = video;
@@ -16,6 +15,8 @@ export class AVPlayback {
     this.sequence = 0;
     this.delay = 30;
     this.started = false;
+    this.held = false;
+    this.userPaused = false;
     this.adjusting = false;
     this.blocked = false;
     this.closed = false;
@@ -95,7 +96,7 @@ export class AVPlayback {
     if (this.closed || !this.buffer || this.buffer.updating || this.mediaSource.readyState !== "open") return;
     const { end } = this.range();
     const retention = Math.min(RETAIN_SECONDS, this.delay + 6);
-    const removeBefore = Math.min(end - retention, this.video.currentTime - 3);
+    const removeBefore = this.userPaused ? end - retention : Math.min(end - retention, this.video.currentTime - 3);
     try {
       if (removeBefore > this.removedThrough + 1) {
         this.removedThrough = removeBefore;
@@ -135,6 +136,7 @@ export class AVPlayback {
     clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
     this.delay = next;
+    if (this.held || this.userPaused) return;
     if (this.started) {
       this.video.pause();
       if (next > previous) this.adjusting = true;
@@ -146,8 +148,27 @@ export class AVPlayback {
     }
     this.tick();
   }
+  // Leave the source, encoder and MSE queue running during an inline pause.
+  // Resume at the selected live delay, even after a long pause.
+  setUserPaused(paused) {
+    if (this.closed || this.held || paused === this.userPaused) return;
+    this.userPaused = paused;
+    clearTimeout(this.resumeTimer);
+    this.resumeTimer = null;
+    this.adjusting = false;
+    if (paused) this.video.pause();
+    else if (this.started) {
+      const { start, end } = this.range();
+      if (end - start >= Math.max(this.delay, this.resumeMargin())) {
+        this.video.currentTime = this.seekTarget(start, end);
+      } else {
+        this.started = false;
+      }
+    }
+    this.tick();
+  }
   async play(userGesture = false) {
-    if (this.closed || this.wantPlay || (this.blocked && !userGesture)) return;
+    if (this.closed || this.held || this.userPaused || this.wantPlay || (this.blocked && !userGesture)) return;
     this.wantPlay = true;
     try { await this.video.play(); this.blocked = false; }
     catch (error) {
@@ -156,17 +177,17 @@ export class AVPlayback {
     } finally { this.wantPlay = false; }
   }
   tick() {
-    if (this.closed) return;
+    if (this.closed || this.held) return;
     const { start, end } = this.range();
     const desired = this.delay;
     const resumeMargin = this.resumeMargin();
     const minStart = Math.max(desired, resumeMargin);
     let remaining = Math.max(0, desired - (this.liveTime() - this.video.currentTime));
-    if (!this.started && end - start >= minStart) {
+    if (!this.userPaused && !this.started && end - start >= minStart) {
       this.video.currentTime = this.seekTarget(start, end);
       this.started = true;
     }
-    if (this.started) {
+    if (this.started && !this.userPaused) {
       if (this.adjusting && remaining <= 0.005) this.adjusting = false;
       // Sub-second steps need a deadline between the regular 250 ms ticks.
       if (this.adjusting && !this.resumeTimer && this.origin !== undefined) {
@@ -187,7 +208,8 @@ export class AVPlayback {
     }
     remaining = Math.max(0, desired - (this.liveTime() - this.video.currentTime));
     if (!this.started) remaining = Math.max(remaining, minStart - (end - start));
-    this.onStatus({ phase: !this.started ? "capturing" : this.video.readyState < 3 ? "interrupted" : "running",
+    this.onStatus({ phase: !this.started ? "capturing" : !this.userPaused && this.video.readyState < 3 ? "interrupted" : "running",
+      userPaused: this.userPaused,
       bufferRemaining: !this.started ? remaining : 0, pauseRemaining: this.adjusting ? remaining : 0,
       actualDelay: this.started ? Math.max(0, end - this.video.currentTime) : null,
       clockDelay: this.started ? Math.max(0, this.liveTime() - this.video.currentTime) : null,

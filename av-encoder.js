@@ -1,5 +1,5 @@
 import { VIDEO_RATE, initSegment, mediaSegment } from "./fragmented-mp4.js";
-import { errorText, rethrowAt } from "./shared.js";
+import { errorText, rethrowAt, withTimeout } from "./shared.js";
 import { measureAacPriming } from "./aac-priming.js";
 import { cropPixels, outputSize, encoderConfig, videoMime } from "./video-options.js";
 
@@ -32,8 +32,8 @@ export class CaptureClock {
 }
 
 export class AVEncoder {
-  constructor({ preset, geometry, maxBytes, onBytes, onFormat, onClock, onError }) {
-    Object.assign(this, { preset, geometry, maxBytes, onBytes, onFormat, onClock, onError });
+  constructor({ preset, geometry, maxBytes, onBytes, onFormat, onClock, onError, elementCapture = false }) {
+    Object.assign(this, { preset, geometry, maxBytes, onBytes, onFormat, onClock, onError, elementCapture });
     this.clock = new CaptureClock();
     this.abort = new AbortController();
     this.samples = { video: [], audio: [] };
@@ -66,11 +66,59 @@ export class AVEncoder {
         try { this.output(type, chunk, meta); } catch (error) { this.onError(errorText(error, `[ENC-013] 无法处理编码输出（${type}）。`)); }
       }
     }, error: error => { if (!this.closed) this.onError(errorText(error, `[ENC-014] 浏览器编码器报错（${type}）。`)); } });
+    if (this.elementCapture && /Mac/.test(globalThis.navigator?.platform)) {
+      await this.prepareVideo(videoTrack.getSettings(), callbacks("video"));
+      if (this.closed) return;
+    }
     this.audio = new AudioEncoder(callbacks("audio"));
     this.audio.configure(audioConfig);
-    this.video = new VideoEncoder(callbacks("video"));
+    this.video ??= new VideoEncoder(callbacks("video"));
     this.read(audioTrack, frame => this.encodeAudio(frame), 64);
     this.read(videoTrack, frame => this.encodeVideo(frame), 1);
+  }
+
+  // On Mac the first VideoToolbox encode can briefly stall the live decoder.
+  // Warm the actual encoder before starting either media clock. Never publish
+  // the warm-up frame. The first live frame is still forced to be a keyframe.
+  async prepareVideo(source, callbacks) {
+    const preset = this.preset;
+    const size = outputSize(source.width && source.height ? source : preset, preset);
+    const config = { ...encoderConfig(preset, size), hardwareAcceleration: "prefer-hardware" };
+    this.acceleration = "prefer-software";
+    let encoder, ready = false;
+    const start = performance.now();
+    try {
+      if (!(await VideoEncoder.isConfigSupported(config)).supported || this.closed) return;
+      let fail, description;
+      const failure = new Promise((_, reject) => { fail = reject; });
+      encoder = this.warmup = new VideoEncoder({
+        output(chunk, meta) {
+          if (ready) callbacks.output(chunk, meta);
+          else description = meta?.decoderConfig?.description;
+        },
+        error(error) { if (ready) callbacks.error(error); else fail(error); },
+      });
+      encoder.configure(config);
+      const pixels = size.width * size.height;
+      const black = new Uint8Array(pixels * 1.5).fill(16).fill(128, pixels);
+      const frame = new VideoFrame(black, { format: "I420", codedWidth: size.width, codedHeight: size.height, timestamp: 0 });
+      try { encoder.encode(frame, { keyFrame: true }); } finally { frame.close(); }
+      await withTimeout(Promise.race([encoder.flush(), failure]), 7000);
+      if (this.closed || !description) return;
+      this.descriptions.video = new Uint8Array(description);
+      this.video = encoder;
+      this.encodingPreset = preset;
+      this.size = size;
+      this.acceleration = config.hardwareAcceleration;
+      ready = true;
+    } catch {
+      // Some devices advertise support but have no free encoder sessions.
+      // No source frames have been consumed, so fallback starts at time zero.
+    } finally {
+      this.warmupMs = Math.round(performance.now() - start);
+      if (!ready && encoder && encoder.state !== "closed") encoder.close();
+      this.warmup = null;
+    }
   }
 
   read(track, encode, maxBufferSize) {
@@ -104,11 +152,22 @@ export class AVEncoder {
     if (captureTime === null || captureTime < 0 || this.video.encodeQueueSize > 4) return;
     const time = captureTime + this.videoLead;
     if (time <= this.videoTime) return;
+    // Element capture has no adjustable frame rate on some Chromium versions.
+    if (this.elementCapture) {
+      const period = VIDEO_RATE / this.preset.fps;
+      const next = this.nextFrame ?? time;
+      if (time < next - period * .25) return;
+      this.nextFrame = Math.max(next, time - period * .5) + period;
+    }
     const rect = this.geometry ? cropPixels(frame, this.geometry) : frame.visibleRect;
     const preset = this.preset;
     if (this.encodingPreset !== preset) {
       const size = outputSize(rect, preset, this.geometry && this.geometry.sourceWidth / this.geometry.sourceHeight);
-      const config = encoderConfig(preset, size);
+      let config = encoderConfig(preset, size);
+      if (this.acceleration) {
+        const preferred = { ...config, hardwareAcceleration: this.acceleration };
+        if ((await VideoEncoder.isConfigSupported(preferred)).supported) config = preferred;
+      }
       if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("[ENC-007] 此浏览器不支持所选画质的 WebCodecs H.264 编码。");
       // Deliver old callbacks before associating output with the new format.
       if (!this.closed && this.encodingPreset) await this.video.flush();
@@ -191,7 +250,7 @@ export class AVEncoder {
   async close() {
     this.closed = true;
     this.abort.abort();
-    for (const encoder of [this.audio, this.video]) {
+    for (const encoder of [this.audio, this.video, this.warmup]) {
       if (encoder && encoder.state !== "closed") encoder.close();
     }
     await Promise.allSettled(this.readers.map(reader => reader.cancel()));
