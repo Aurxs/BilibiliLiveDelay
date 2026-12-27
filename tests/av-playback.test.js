@@ -279,3 +279,51 @@ test("pause during initial fill does not play early or throw away buffered media
   assert.equal(f.video.paused, false);
   f.player.close();
 });
+
+test("partially reversing an increase waits for the actual gap without replaying history", () => {
+  const f = fixture();
+  f.player.delay = 3;
+  f.video.currentTime = 97;
+  f.start(91);
+  f.head(100);
+  f.player.setDelay(30);
+  f.head(101);
+  f.player.setDelay(20);
+  assert.equal(f.video.currentTime, 97);
+  assert.equal(f.video.paused, true);
+  assert.equal(f.status().pauseRemaining, 16);
+  f.head(117);
+  f.player.tick();
+  assert.equal(f.video.paused, false);
+  assert.equal(f.status().clockDelay, 20);
+  f.player.close();
+});
+
+test("late resume timer seeks forward to target and a pending play cannot bypass a hold", async () => {
+  const f = fixture();
+  f.player.setDelay(35);
+  await f.player.play(true);
+  assert.equal(f.video.paused, true);
+  f.head(45.4);
+  f.player.tick();
+  assert.equal(f.video.paused, false);
+  assert.equal(f.status().clockDelay, 35);
+  f.player.close();
+});
+
+test("closing during sourceopen cancels the old deadline and ignores late sourceopen", async t => {
+  const original = globalThis.MediaSource;
+  globalThis.MediaSource = class extends EventTarget {
+    static isTypeSupported() { return true; }
+    addSourceBuffer() { assert.fail("closed player reopened"); }
+  };
+  t.after(() => { globalThis.MediaSource = original; });
+  t.mock.method(URL, "createObjectURL", () => "blob:test");
+  const f = fixture();
+  const opening = f.player.configure("video/mp4", 3);
+  f.player.close();
+  const result = await Promise.race([opening.then(() => "closed"), new Promise(r => setImmediate(() => r("pending")))]);
+  f.player.mediaSource.dispatchEvent(new Event("sourceopen"));
+  assert.equal(result, "closed");
+  assert.equal(f.player.timer, undefined);
+});

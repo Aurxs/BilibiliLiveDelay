@@ -3,6 +3,20 @@ import { MAX_DELAY, errorText, normalizeDelay } from "./shared.js";
 export const SAFETY_BUFFER = 0;
 export const RETAIN_SECONDS = MAX_DELAY + 15;
 
+// MSE can evict the paused frame while live capture continues. Freeze only
+// the displayed frame, and release its pixels on resume or teardown.
+export function freezeFrame(video, canvas, paused) {
+  if (!paused && !canvas.hidden) {
+    canvas.hidden = true;
+    canvas.width = canvas.height = 0;
+  } else if (paused && canvas.hidden && video.readyState >= 2 && video.videoWidth) {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    canvas.hidden = false;
+  }
+}
+
 // Every src/currentTime operation here belongs to the delayed output element.
 export class AVPlayback {
   constructor(video, { onStatus = () => {}, onError = () => {} } = {}) {
@@ -34,10 +48,12 @@ export class AVPlayback {
     const page = this.video.ownerDocument;
     const initialVisibility = page?.visibilityState ?? "unknown";
     let wasVisible = initialVisibility === "visible";
-    const listeners = new AbortController();
+    const listeners = this.opening = new AbortController();
     page?.addEventListener("visibilitychange", () => { wasVisible ||= page.visibilityState === "visible"; }, { signal: listeners.signal });
     let timer;
     await new Promise((resolve, reject) => {
+      // A disconnected output is intentionally abandoned, never a late PLAY-003.
+      listeners.signal.addEventListener("abort", () => resolve(), { once: true });
       timer = setTimeout(() => {
         const details = [
           "等待事件 sourceopen（上限 6 秒）",
@@ -62,7 +78,7 @@ export class AVPlayback {
       // extension player's load. The source site's media is never touched.
       this.video.src = this.url;
       this.video.load();
-    }).finally(() => { clearTimeout(timer); listeners.abort(); });
+    }).finally(() => { clearTimeout(timer); listeners.abort(); this.opening = null; });
   }
   append(bytes, sequence, mime) {
     if (this.closed) return;
@@ -132,23 +148,23 @@ export class AVPlayback {
   setDelay(value) {
     const next = normalizeDelay(value);
     if (next === this.delay) return;
-    const previous = this.delay;
     clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
     this.delay = next;
     if (this.held || this.userPaused) return;
     if (this.started) {
       this.video.pause();
-      if (next > previous) this.adjusting = true;
-      else {
-        this.adjusting = false;
+      // The previous target may still be filling. Never rewind played content
+      // when reducing a pending wait to a target that still needs more time.
+      this.adjusting = next > this.liveTime() - this.video.currentTime;
+      if (!this.adjusting) {
         const { start, end } = this.range();
-        this.video.currentTime = this.seekTarget(start, end);
+        this.video.currentTime = Math.max(this.video.currentTime, this.seekTarget(start, end));
       }
     }
     this.tick();
   }
-  // Leave the source, encoder and MSE queue running during an inline pause.
+  // Keep capture, encoding and the MSE queue running during a user pause.
   // Resume at the selected live delay, even after a long pause.
   setUserPaused(paused) {
     if (this.closed || this.held || paused === this.userPaused) return;
@@ -168,7 +184,7 @@ export class AVPlayback {
     this.tick();
   }
   async play(userGesture = false) {
-    if (this.closed || this.held || this.userPaused || this.wantPlay || (this.blocked && !userGesture)) return;
+    if (this.closed || this.held || this.userPaused || this.adjusting || !this.started || this.wantPlay || (this.blocked && !userGesture)) return;
     this.wantPlay = true;
     try { await this.video.play(); this.blocked = false; }
     catch (error) {
@@ -188,7 +204,15 @@ export class AVPlayback {
       this.started = true;
     }
     if (this.started && !this.userPaused) {
-      if (this.adjusting && remaining <= 0.005) this.adjusting = false;
+      if (this.adjusting && remaining <= 0.005) {
+        this.adjusting = false;
+        clearTimeout(this.resumeTimer);
+        this.resumeTimer = null;
+        // A background timer can wake late. Advance once, without changing speed.
+        if (this.liveTime() - this.video.currentTime > desired + 0.1) {
+          this.video.currentTime = Math.max(this.video.currentTime, this.seekTarget(start, end));
+        }
+      }
       // Sub-second steps need a deadline between the regular 250 ms ticks.
       if (this.adjusting && !this.resumeTimer && this.origin !== undefined) {
         this.resumeTimer = setTimeout(() => {
@@ -214,18 +238,23 @@ export class AVPlayback {
       actualDelay: this.started ? Math.max(0, end - this.video.currentTime) : null,
       clockDelay: this.started ? Math.max(0, this.liveTime() - this.video.currentTime) : null,
       bufferedSeconds: end - start, blocked: this.blocked,
-      notice: this.blocked ? "请在延迟播放页点击「播放声音与画面」，允许 Chrome 输出。"
-        : this.started && this.video.readyState < 3 ? "采集数据暂时不足，正在等待恢复；不会操作原网页播放器。" : "" });
+      notice: this.blocked ? "等待播放"
+        : this.started && this.video.readyState < 3 ? "等待直播恢复" : "" });
     this.pump();
+  }
+  hold() {
+    this.held = true;
+    this.opening?.abort();
+    clearTimeout(this.resumeTimer);
+    clearInterval(this.timer);
+    this.video.pause();
   }
   fail(error) { if (!this.closed) { this.close(); this.onError(error); } }
   close() {
     if (this.closed) return;
     this.closed = true;
-    clearInterval(this.timer);
-    clearTimeout(this.resumeTimer);
+    this.hold();
     this.video.removeEventListener("error", this.errorHandler);
-    this.video.pause();
     this.video.removeAttribute("src");
     this.video.load();
     if (this.url) URL.revokeObjectURL(this.url);
