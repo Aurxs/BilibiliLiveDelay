@@ -7,9 +7,10 @@ const hiddenRow = "data-live-sync-pending";
 
 export class TimedComments {
   queue = [];
+  constructor(discard = () => {}) { this.discard = discard; }
   add(time, value) {
     this.queue.push({ time, value });
-    if (this.queue.length > LIMIT) this.queue.splice(0, 100);
+    if (this.queue.length > LIMIT) for (const item of this.queue.splice(0, 100)) this.discard(item.value);
   }
   drain(position, show) {
     let count = 0;
@@ -18,7 +19,7 @@ export class TimedComments {
       show(item.value, position - item.time);
       count++;
     }
-    this.queue.splice(0, count);
+    if (count) this.queue.splice(0, count);
   }
 }
 
@@ -41,11 +42,18 @@ function copyBullet(node) {
   return { copy, width: node.parentElement.clientWidth, height: node.parentElement.clientHeight };
 }
 
+// Release image backing stores immediately, including on skipped or evicted
+// comments. Keep every visible pixel at its native size.
+function discardBullet({ copy }) {
+  for (const image of copy.querySelectorAll("canvas")) image.width = image.height = 0;
+  copy.remove();
+}
+
 export function delayDanmaku(source, playback) {
   const doc = source.ownerDocument, player = source.closest("#live-player");
   const gifts = delayGiftEffects(doc, playback);
   const stats = { bullets: 0, messages: 0 };
-  const queue = new TimedComments(), visible = new Map(), shown = new WeakSet();
+  const queue = new TimedComments(discardBullet), visible = new Map(), shown = new WeakSet();
   const style = doc.createElement("style");
   style.textContent = `[data-live-sync-original]{opacity:0!important;pointer-events:none!important}
     [${hiddenRow}]{display:none!important}`;
@@ -53,7 +61,23 @@ export function delayDanmaku(source, playback) {
   const layer = doc.createElement("div");
   layer.dataset.liveSync = "danmaku";
   layer.style.cssText = "position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:paint";
-  let original, chat, rows = [];
+  let original, chat;
+  // At most LIMIT strong references. Overflow stays on the site's nodes,
+  // indexed by deadline only when the normal queue cannot hold it.
+  const rows = new Map(), deadlines = new WeakMap();
+  let overflowAt = Infinity, lastTime = 0;
+  const arrival = () => lastTime = Math.max(lastTime, playback.origin === undefined ? 0 : playback.liveTime());
+  function hide(row, time) {
+    rows.delete(row);
+    rows.set(row, time);
+    deadlines.set(row, time);
+    row.setAttribute(hiddenRow, "");
+    if (rows.size > LIMIT) {
+      const [oldest, deadline] = rows.entries().next().value;
+      rows.delete(oldest);
+      overflowAt = Math.min(overflowAt, deadline);
+    }
+  }
   const bullets = new MutationObserver(records => {
     const changed = new Set();
     for (const record of records) {
@@ -70,21 +94,27 @@ export function delayDanmaku(source, playback) {
       if (!node.matches(SHOW) || !original.contains(node)) { shown.delete(node); continue; }
       if (shown.has(node)) continue;
       shown.add(node);
-      if (!playback.held && playback.origin !== undefined) queue.add(playback.liveTime(), copyBullet(node));
+      if (!playback.held) queue.add(arrival(), copyBullet(node));
     }
   });
   const messages = new MutationObserver(records => {
-    for (const record of records) for (const row of record.addedNodes) {
-      if (row.nodeType !== 1 || !row.matches(".chat-item")) continue;
-      row.setAttribute(hiddenRow, "");
-      rows.push({ time: playback.liveTime(), row });
-      if (rows.length > LIMIT) rows = rows.filter(item => item.row.isConnected).slice(-LIMIT);
+    for (const record of records) {
+      for (const row of record.removedNodes) {
+        if (row.nodeType !== 1 || !row.hasAttribute(hiddenRow)) continue;
+        rows.delete(row);
+        deadlines.delete(row);
+        row.removeAttribute(hiddenRow);
+      }
+      for (const row of record.addedNodes) {
+        if (row.nodeType === 1 && row.matches(".chat-item")) hide(row, arrival());
+      }
     }
   });
   function restoreChat(replacing = false) {
     messages.disconnect();
     if (!replacing) chat?.querySelectorAll("[" + hiddenRow + "]").forEach(row => row.removeAttribute(hiddenRow));
-    rows = [];
+    rows.clear();
+    overflowAt = Infinity;
   }
   function bind() {
     const next = player.querySelector(".web-player-danmaku .danmaku-item-container");
@@ -103,25 +133,36 @@ export function delayDanmaku(source, playback) {
       restoreChat();
       chat = nextChat;
       if (chat) {
-        rows = [...chat.querySelectorAll("[" + hiddenRow + "]")].map(row => ({ time: 0, row }));
+        chat.querySelectorAll("[" + hiddenRow + "]").forEach(row => hide(row, 0));
         messages.observe(chat, { childList: true });
       }
     }
   }
   function revealChat(position) {
-    if (!rows.length) return;
+    const first = rows.size ? rows.values().next().value : Infinity;
+    if (!chat || Math.min(first, overflowAt) > position) return;
     const scroll = chat.closest("#chat-history-list") || chat.parentElement;
     const pinned = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 32;
-    let changed = false;
-    rows = rows.filter(({ time, row }) => {
-      if (!row.isConnected) return false;
-      if (time > position) return true;
+    const reveal = row => {
       row.removeAttribute(hiddenRow);
+      deadlines.delete(row);
       stats.messages++;
-      changed = true;
-      return false;
-    });
-    if (changed && pinned) scroll.scrollTop = scroll.scrollHeight;
+    };
+    if (overflowAt <= position) {
+      overflowAt = Infinity;
+      for (const row of chat.querySelectorAll("[" + hiddenRow + "]")) {
+        if (rows.has(row)) continue;
+        const time = deadlines.get(row) ?? 0;
+        if (time <= position) reveal(row);
+        else overflowAt = Math.min(overflowAt, time);
+      }
+    }
+    for (const [row, time] of rows) {
+      if (time > position) break;
+      rows.delete(row);
+      reveal(row);
+    }
+    if (pinned) scroll.scrollTop = scroll.scrollHeight;
   }
   function place(item) {
     const { copy, width, height } = item;
@@ -137,23 +178,38 @@ export function delayDanmaku(source, playback) {
   function tick() {
     if (!original?.isConnected || !chat?.isConnected) bind();
     gifts.tick(playback.video.currentTime);
-    if (!playback.started || playback.closed) return;
+    if (!playback.started || playback.closed || playback.held) return;
     const video = playback.video, position = video.currentTime;
     revealChat(position);
+    if (!visible.size && (queue.queue[0]?.time ?? Infinity) > position) return;
+    let additions, batch;
+    const enabled = !!original?.clientWidth && !!original.clientHeight;
     queue.drain(position, (item, age) => {
-      const { copy } = item;
-      if (!original || !original.clientWidth || !original.clientHeight || age > 0.75) return;
+      if (!enabled || age > 0.75) return discardBullet(item);
       place(item);
-      layer.append(copy);
-      stats.bullets++;
-      const animation = copy.getAnimations()[0];
-      const duration = animation?.effect.getComputedTiming().duration || 5000;
-      visible.set(copy, { ...item, start: position - age, animation, duration });
+      (batch ??= doc.createDocumentFragment()).append(item.copy);
+      (additions ??= []).push({ ...item, start: position - age });
     });
+    if (batch) {
+      layer.append(batch);
+      // Read the animation tree once, after all the writes. Keep the first
+      // animation owned by each bullet, ignoring animations of its children.
+      const animations = new Map();
+      if (additions.length > 1) for (const animation of layer.getAnimations({ subtree: true })) {
+        const node = animation.effect?.target;
+        if (node && !animations.has(node)) animations.set(node, animation);
+      }
+      for (const item of additions) {
+        const animation = additions.length === 1 ? item.copy.getAnimations()[0] : animations.get(item.copy);
+        const duration = animation?.effect.getComputedTiming().duration || 5000;
+        visible.set(item.copy, { ...item, animation, duration });
+      }
+      stats.bullets += additions.length;
+    }
     visible.forEach(({ start, duration, animation }, copy) => {
       const age = (position - start) * 1000;
-      if (age < 0 || age >= duration || !original?.clientWidth) {
-        copy.remove();
+      if (age < 0 || age >= duration || !enabled) {
+        discardBullet({ copy });
         visible.delete(copy);
       } else if (animation) {
         if (video.paused && animation.playState === "running") animation.pause();
@@ -173,7 +229,8 @@ export function delayDanmaku(source, playback) {
     restoreChat(replacing);
     layer.remove();
     style.remove();
-    queue.queue.length = 0;
+    queue.drain(Infinity, discardBullet);
+    visible.forEach(discardBullet);
     visible.clear();
   } };
 }
@@ -330,7 +387,7 @@ export function delayGiftEffects(doc, playback) {
         if (capture) for (const surface of item.surfaces) sample(surface, item, live);
       }
     }
-    if (!playback.started || playback.closed) return;
+    if (!playback.started || playback.closed || playback.held) return;
     for (const item of effects) {
       if (position >= item.end || !item.host.isConnected) { remove(item); continue; }
       if (!item.copy || position < item.at) continue;
