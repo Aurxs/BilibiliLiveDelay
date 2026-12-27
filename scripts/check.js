@@ -15,6 +15,24 @@ for (const permission of manifest.permissions) {
 for (const name of [manifest.background.service_worker, "offscreen.html", "control.html", "control.js", "control.css", "error-display.js", "error-display.css", "viewer.html", "viewer.js", "av-engine.js", "av-playback.js", "crop.html", "crop.js", "av-encoder.js", "aac-priming.js", "fragmented-mp4.js", "player-locator.js", "element-picker.js"]) {
   if (!fs.existsSync(path.join(root, name))) throw new Error(`Missing file: ${name}`);
 }
+if (manifest.version !== JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version) {
+  throw new Error("Extension and package versions must match.");
+}
+const [rule] = manifest.web_accessible_resources || [];
+if (manifest.web_accessible_resources?.length !== 1 || rule.matches?.join() !== "https://live.bilibili.com/*") {
+  throw new Error("Inline resources must be restricted to Bilibili Live.");
+}
+const imports = new Set();
+function checkInline(file) {
+  if (imports.has(file)) return;
+  imports.add(file);
+  if (!rule.resources.includes(file)) throw new Error("Missing inline resource: " + file);
+  const module = fs.readFileSync(path.join(root, file), "utf8");
+  for (const [, dependency] of module.matchAll(/from\s+["']\.\/(.+?\.js)["']/g)) checkInline(dependency);
+}
+checkInline("bili-inline.js");
+checkInline("design.css");
+if (rule.resources.some(file => !imports.has(file))) throw new Error("Unexpected web-accessible resource.");
 const source = files.map(name => fs.readFileSync(path.join(root, name), "utf8")).join("\n");
 // Codes are stable source locations; a duplicate makes a screenshot ambiguous.
 const codes = source.match(/\[[A-Z][A-Z0-9]*-\d{3}\]/g) || [];
@@ -33,4 +51,4 @@ const locator = fs.readFileSync(path.join(root, "player-locator.js"), "utf8");
 if (/\.(src|srcObject|currentTime|volume|muted|innerHTML|outerHTML)\s*=|\.style\b|\.(play|pause|load|appendChild|removeChild|setAttribute)\s*\(|fetch\s*\(/.test(locator)) {
   throw new Error("Page locator must remain read-only.");
 }
-console.log(`PASS: ${files.length} JS files parsed; MV3 permissions checked; page locator read-only; no player control/network integrations.`);
+console.log(`PASS: ${files.length} JS files parsed; MV3 permissions checked; read-only locator and inline resource graph checked.`);

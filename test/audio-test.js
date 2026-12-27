@@ -1,3 +1,5 @@
+import { installControls } from "../playback-ui.js";
+installControls();
 const $ = id => document.getElementById(id);
 const PERIOD = 8;
 const FIRST = 2;
