@@ -9,7 +9,27 @@ const CONTROL_URL = chrome.runtime.getURL("control.html");
 const CROP_URL = chrome.runtime.getURL("crop.html");
 let operations = Promise.resolve();
 let startingAV = null;
-let startingInline = null;
+let startup;
+let openingState;
+let stopVersion = 0;
+
+// STOP signals a pending START immediately. Final teardown, storage updates
+// and subsequent starts (including alignment) stay serialized.
+function enqueueStart(operation) {
+  const version = stopVersion;
+  return enqueue(async () => {
+    if (version !== stopVersion) return readState();
+    const controller = startup = new AbortController();
+    try { return await operation(controller.signal); }
+    finally { startup = null; openingState = null; }
+  });
+}
+
+function requestStop() {
+  stopVersion++;
+  startup?.abort();
+  return enqueue(stop);
+}
 
 // Serialize mutations; repeated action clicks cannot create parallel audio paths.
 function enqueue(operation) {
@@ -34,10 +54,10 @@ async function ensureOffscreen() {
   });
 }
 
-async function engineMessage(type, data = {}, timeout = 4000) {
+async function engineMessage(type, data = {}, timeout = 4000, signal) {
   const result = await withTimeout(chrome.runtime.sendMessage({
     channel: CHANNEL, target: "offscreen", type, ...data,
-  }), timeout, undefined, `[SW-021] 后台引擎未及时响应（${type}）。`);
+  }), timeout, undefined, `[SW-021] 后台引擎未及时响应（${type}）。`, signal);
   if (!result?.ok) throw new Error(result?.error || "[SW-001] 音频引擎没有响应。");
   return result.state;
 }
@@ -51,16 +71,46 @@ async function savedMode() {
   return normalizeMode((await chrome.storage.local.get("mode")).mode);
 }
 async function savedVideoOptions() {
-  const { videoOptions: saved } = await chrome.storage.local.get("videoOptions");
-  return { ...videoOptions(saved), inlineRegion: "player",
-    biliPlacement: biliPlacement((await chrome.storage.local.get("biliPlacement")).biliPlacement) };
+  const { videoOptions: saved, biliPlacement: placement } = await chrome.storage.local.get(["videoOptions", "biliPlacement"]);
+  return { ...videoOptions(saved), inlineRegion: "player", biliPlacement: biliPlacement(placement) };
 }
+
 async function inlineMessage(state, type, data = {}) {
-  const reply = await chrome.tabs.sendMessage(state.tabId, {
+  const reply = await withTimeout(chrome.tabs.sendMessage(state.tabId, {
     channel: CHANNEL, target: "inline", sessionId: state.sessionId, type, ...data,
-  }, { frameId: 0 });
+  }, { frameId: 0 }), type === "QUALITY" ? 8000 : 2000, undefined, "[SW-048] 原位播放器暂时没有响应。");
   if (!reply?.ok || reply.state?.sessionId !== state.sessionId) throw new Error(reply?.error || "[SW-041] 原位播放已结束。");
   return reply.state;
+}
+
+// A failed message is not proof of navigation. Check the isolated world's
+// session marker, without relying on the worker staying awake.
+async function inlineGone(state) {
+  try {
+    const [probe] = await withTimeout(chrome.scripting.executeScript({
+      target: { tabId: state.tabId, frameIds: [0] },
+      func: () => globalThis.__liveAudioSyncSession ?? null,
+    }), 1500);
+    return !!probe && (probe.result === null || (typeof probe.result === "string" && probe.result !== state.sessionId));
+  } catch {
+    try {
+      const tab = await chrome.tabs.get(state.tabId);
+      return Boolean(tab.url && !isBiliRoom(tab.url));
+    } catch (error) {
+      return /no tab with id/i.test(error.message);
+    }
+  }
+}
+
+async function stopInline(state) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (!(await inlineMessage(state, "STOP")).active) return;
+    } catch {
+      if (await inlineGone(state)) return;
+    }
+  }
+  throw new Error("[SW-049] 尚未确认原位播放已停止，请重试或刷新直播页面。");
 }
 
 function inlineEnded(state, error) {
@@ -68,26 +118,34 @@ function inlineEnded(state, error) {
     bufferRemaining: 0, pauseRemaining: 0 };
 }
 
-async function startInline(state) {
-  startingInline = { ...state, inline: true };
+async function startInline(state, signal) {
+  const startingInline = openingState = { ...state, inline: true };
   try {
     await remember(startingInline);
-    const [injection] = await chrome.scripting.executeScript({
+    signal.throwIfAborted();
+    const [injection] = await withTimeout(chrome.scripting.executeScript({
       target: { tabId: state.tabId, frameIds: [0] },
       func: async function openBiliPlayer(initial) {
         const { startBiliPlayer } = await import(chrome.runtime.getURL("bili-inline.js"));
-        return startBiliPlayer(initial);
+        // A suspended document may resume after startup was cancelled.
+        const reply = await chrome.runtime.sendMessage({ channel: "live-audio-sync", target: "worker",
+          type: "INLINE_READY", sessionId: initial.sessionId });
+        if (reply?.ok) return startBiliPlayer(initial);
       },
       args: [startingInline],
-    });
+    }), 8000, late => {
+      if (late?.[0]?.result?.active) void inlineMessage(state, "STOP").catch(() => {});
+    }, "[SW-050] 加载原位播放器超时。", signal);
     if (!injection?.result?.active || injection.result.sessionId !== state.sessionId) {
       throw new Error(injection?.result?.error || "[SW-042] 无法启动原位播放，请试用独立标签页。");
     }
     return await remember(injection.result);
   } catch (error) {
+    if (signal.aborted) return startingInline; // queued STOP or tab removal owns confirmation.
+    openingState = null;
     await inlineMessage(startingInline, "STOP").catch(() => {});
     return remember({ ...inlineEnded(state, errorText(error, "[SW-043] 原位播放启动失败，请尝试独立标签页。")), phase: "error" });
-  } finally { startingInline = null; }
+  }
 }
 async function locate(tabId, sessionId, scope, manual) {
   const results = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] },
@@ -103,6 +161,7 @@ async function removeLocator(state) {
 }
 
 async function remember(state) {
+  if (!state.active && state.alignAudio) state = { ...state, alignAudio: false };
   await chrome.storage.session.set({ lastState: state });
   const text = state.active ? (state.phase === "capturing" ? "…" : state.phase === "interrupted" ? "~" : formatBadgeDelay(state.delay))
     : state.phase === "error" || state.phase === "interrupted" ? "!" : "";
@@ -116,17 +175,28 @@ async function remember(state) {
 }
 
 async function readState() {
-  if (startingInline) return startingInline;
-  const options = await savedVideoOptions();
-  if (await hasOffscreen()) return { ...options, ...await engineMessage("STATE") };
+  if (openingState) return openingState;
   const { lastState } = await chrome.storage.session.get("lastState");
   if (lastState?.active && lastState.inline) {
     try { return await inlineMessage(lastState, "STATE"); }
-    catch { return inlineEnded(lastState, "[SW-044] 直播页面已关闭或刷新，请重新启动延迟。"); }
+    catch {
+      if (await inlineGone(lastState)) {
+        const ended = inlineEnded(lastState, "[SW-044] 直播页面已关闭或刷新，请重新启动延迟。");
+        // STATE polls bypass the queue. A late poll must never overwrite a new session.
+        void enqueue(async () => {
+          const saved = (await chrome.storage.session.get("lastState")).lastState;
+          if (saved?.active && saved.sessionId === lastState.sessionId) await remember(ended);
+        }).catch(console.error);
+        return ended;
+      }
+      return { ...lastState, phase: "interrupted", notice: "原位播放器暂时没有响应，请重试停止。" };
+    }
   }
+  const options = await savedVideoOptions();
+  if (await hasOffscreen()) return { ...options, ...await engineMessage("STATE") };
   if (lastState?.active) {
     return {
-      ...options, ...lastState, active: false, phase: "interrupted", contextState: "closed",
+      ...options, ...lastState, active: false, alignAudio: false, phase: "interrupted", contextState: "closed",
       bufferRemaining: 0, transitionRemaining: 0, pauseRemaining: 0,
       error: "[SW-003] 后台音频引擎已关闭，采集已释放。请回到网页点击扩展图标重新启动。",
     };
@@ -179,9 +249,32 @@ async function openStartingViewer(sessionId) {
   return startup.opening ??= createPlaybackTab(startup);
 }
 
-async function start(tab, requestedMode) {
+async function launchCapture(tab, state, geometry, signal) {
+  signal.throwIfAborted();
+  // Consume the short-lived ID before opening the foreground viewer.
+  const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id })
+    .catch(rethrowAt("[SW-026] 无法取得采集授权，请回到直播页点击扩展图标。"));
+  signal.throwIfAborted();
+  if (state.mode === "av") startingAV = { state, windowId: tab.windowId, muted: tab.mutedInfo?.muted };
+  try {
+    const { sessionId, tabId, tabTitle, mode, quality, region, delay, alignAudio } = state;
+    const result = await engineMessage("START", { data: {
+      streamId, sessionId, tabId, tabTitle, mode, quality, region, delay, alignAudio, geometry,
+    } }, 25000, signal);
+    if (!result.active) await releaseCapture(state);
+    return await remember(result);
+  } finally { startingAV = null; }
+}
+
+async function releaseCapture(state) {
+  await removeLocator(state);
+  await closeViewer(state);
+  await closeOffscreen();
+}
+
+async function start(tab, requestedMode, signal) {
   const current = await readState();
-  if (current.active) return current;
+  if (current.active || signal.aborted) return current;
   const delay = await savedDelay();
   const mode = normalizeMode(requestedMode ?? await savedMode());
   await chrome.storage.local.set({ mode });
@@ -193,8 +286,9 @@ async function start(tab, requestedMode) {
   const starting = { ...idleState(delay), ...options, mode, active: true, phase: "capturing", tabId: target.id, tabTitle: target.title,
     sessionId: crypto.randomUUID(), viewerTabId: null };
   if (mode === "av" && isBiliRoom(tab.url) && options.region === options.inlineRegion && options.biliPlacement === "inline") {
-    return startInline(starting);
+    return startInline(starting, signal);
   }
+  openingState = starting;
   await remember(starting);
   try {
     let geometry = null;
@@ -209,31 +303,19 @@ async function start(tab, requestedMode) {
     await ensureOffscreen().catch(rethrowAt("[SW-024] 无法启动后台采集页面。"));
     // Drain any previous terminal cleanup before obtaining a fresh short-lived
     // stream ID; never race a new capture against a closing native encoder.
-    await engineMessage("CLEANUP", {}, 7000);
-    // The offscreen document consumes the single-use ID immediately while the
-    // source tab is still selected. It requests the foreground viewer once it
-    // has the stream, before the engine begins waiting for MediaSource.
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: target.id })
-      .catch(rethrowAt("[SW-026] 无法取得采集授权，请回到直播页点击扩展图标。"));
-    if (mode === "av") startingAV = { state: starting, windowId: tab.windowId, muted: tab.mutedInfo?.muted };
-    const result = await engineMessage("START", { data: {
-      streamId, tabId: target.id, tabTitle: target.title,
-      sessionId: starting.sessionId, delay, mode, ...options, geometry,
-    } }, 25000).finally(() => { startingAV = null; });
-    if (!result.active) { await removeLocator(starting); await closeViewer(starting); await closeOffscreen(); }
-    return remember(result);
+    await engineMessage("CLEANUP", {}, 7000, signal);
+    return await launchCapture(tab, starting, geometry, signal);
   } catch (error) {
-    // Closing the document also stops tracks if a START reply was lost.
-    await removeLocator(starting);
-    await closeViewer(starting);
-    await closeOffscreen();
+    await releaseCapture(starting);
+    if (signal.aborted) return remember({ ...idleState(delay), mode: await savedMode(), ...options });
     return remember({ ...starting, active: false, phase: "error", error: errorText(error, "[SW-022] 启动失败，请回到目标网页重试。") });
   }
 }
 
 async function stop() {
-  const current = await readState().catch(() => idleState());
-  if (current.inline) await inlineMessage(current, "STOP");
+  const { lastState } = await chrome.storage.session.get("lastState");
+  const current = lastState?.active && lastState.inline ? lastState : await readState().catch(() => lastState || idleState());
+  if (current.active && current.inline) await stopInline(current);
   try {
     await closeViewer(current); // Remove A/V output before restoring source audio.
     if (await hasOffscreen()) await engineMessage("STOP", {}, current.mode === "av" ? 7000 : 5000);
@@ -260,9 +342,20 @@ async function openCropPicker(tabId) {
   const key = crypto.randomUUID();
   const picker = { key, image, tabId, url: tab.url, title: tab.title, viewport: geometry.viewport, createdAt: Date.now() };
   await chrome.storage.session.set({ cropPicker: picker });
-  const page = await chrome.tabs.create({ url: `${CROP_URL}#${key}`, active: true });
-  await chrome.storage.session.set({ cropPicker: { ...picker, pickerTabId: page.id } });
+  try {
+    const page = await chrome.tabs.create({ url: CROP_URL + "#" + key, active: true });
+    await chrome.storage.session.set({ cropPicker: { ...picker, pickerTabId: page.id } });
+  } catch (error) {
+    await clearCrop(key);
+    throw error;
+  }
   return state;
+}
+
+async function clearCrop(key) {
+  if ((await chrome.storage.session.get("cropPicker")).cropPicker?.key === key) {
+    await chrome.storage.session.remove("cropPicker");
+  }
 }
 
 async function cropPicker(message) {
@@ -300,6 +393,7 @@ async function inlineCommand(message, sender) {
   switch (message.type) {
     case "INLINE_ENDED": return remember(inlineEnded(lastState, message.error));
     case "INLINE_CHANGED": return remember(await readState());
+    case "INLINE_STOPPED": return remember({ ...idleState(lastState.delay), ...await savedVideoOptions(), mode: await savedMode() });
     case "STOP": return stop();
     case "QUALITY": {
       const next = await inlineMessage(lastState, "QUALITY", { quality: message.quality });
@@ -315,7 +409,7 @@ async function inlineCommand(message, sender) {
   }
 }
 
-async function alignInViewer(tabId) {
+async function alignInViewer(tabId, signal) {
   const current = await readState();
   if (!current.active || current.mode !== "audio" || !(await hasOffscreen())) {
     throw new Error("[SW-035] 请先在纯音频模式下开始延迟，再前往音画页对齐。");
@@ -352,21 +446,13 @@ async function alignInViewer(tabId) {
   };
   try {
     await engineMessage("STOP", {}, 5000);
-    await engineMessage("CLEANUP", {}, 7000);
+    await engineMessage("CLEANUP", {}, 7000, signal);
+    openingState = starting;
     await remember(starting);
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id })
-      .catch(rethrowAt("[SW-038] 无法取得音画采集授权，请回到源直播页重试。"));
-    startingAV = { state: starting, windowId: tab.windowId, muted: tab.mutedInfo?.muted };
-    const result = await engineMessage("START", { data: {
-      streamId, tabId: tab.id, tabTitle: starting.tabTitle,
-      sessionId, delay, mode: "av", alignAudio: true, ...options, region, geometry,
-    } }, 25000).finally(() => { startingAV = null; });
-    if (!result.active) { await removeLocator(starting); await closeViewer(starting); await closeOffscreen(); }
-    return remember(result);
+    return await launchCapture(tab, starting, geometry, signal);
   } catch (error) {
-    await removeLocator(starting);
-    await closeViewer(starting);
-    await closeOffscreen();
+    await releaseCapture(starting);
+    if (signal.aborted) return remember({ ...idleState(delay), mode: await savedMode(), ...options });
     return remember({ ...starting, active: false, phase: "error", error: errorText(error, "[SW-039] 无法打开音画对齐页，请回到直播页重试。") });
   }
 }
@@ -412,7 +498,7 @@ async function viewerCommand(message, tabId) {
     if (![-0.5, -0.1, 0.1, 0.5].includes(message.step)) throw new Error("[SW-013] 无效的微调步进。");
     return setDelay(state.delay + message.step, state.sessionId);
   }
-  const next = await engineMessage("QUALITY", { sessionId: state.sessionId, quality: message.quality });
+  const next = await engineMessage("QUALITY", { sessionId: state.sessionId, quality: message.quality }, 9000);
   await chrome.storage.local.set({ videoOptions: videoOptions(next) });
   return remember(next);
 }
@@ -427,8 +513,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const fromControl = sender.url === CONTROL_URL;
   const fromCrop = sender.url === CROP_URL || sender.url?.startsWith(`${CROP_URL}#`);
   let operation;
-  if (sender.tab && sender.frameId === 0 && isBiliRoom(sender.url) && message.sessionId &&
-      ["INLINE_CHANGED", "INLINE_ENDED", "DELAY", "QUALITY", "STOP"].includes(message.type)) {
+  const fromRoom = sender.tab && sender.frameId === 0 && isBiliRoom(sender.url) && message.sessionId;
+  if (fromRoom && message.type === "INLINE_READY") {
+    respond({ ok: !!openingState?.inline && !startup?.signal.aborted && openingState.tabId === sender.tab.id &&
+      openingState.sessionId === message.sessionId });
+    return;
+  }
+  if (fromRoom && ["INLINE_CHANGED", "INLINE_ENDED", "INLINE_STOPPED", "DELAY", "QUALITY", "STOP"].includes(message.type)) {
     operation = enqueue(() => inlineCommand(message, sender));
   } else if (message.type === "OPEN_STARTING_VIEWER" && fromOffscreen) {
     // START already holds the command queue and is waiting for this reply.
@@ -460,8 +551,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   } else if (fromControl) {
     switch (message.type) {
       case "STATE": operation = readState(); break; // Do not block the UI behind a pending capture.
-      case "STOP": operation = enqueue(stop); break;
-      case "ALIGN_IN_VIEWER": operation = enqueue(() => alignInViewer(message.tabId)); break;
+      case "STOP": operation = requestStop(); break;
+      case "ALIGN_IN_VIEWER": operation = enqueueStart(signal => alignInViewer(message.tabId, signal)); break;
       case "SWITCH_TO_AUDIO": operation = enqueue(() => switchToAudio()); break;
       case "DELAY": operation = enqueue(() => setDelay(message.delay)); break;
       case "BILI_PLACEMENT": operation = enqueue(async () => {
@@ -504,13 +595,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         }
         return state;
       }); break;
-      case "START": operation = enqueue(async () => {
+      case "START": operation = enqueueStart(async signal => {
         if (!Number.isInteger(message.tabId)) throw new Error("[SW-018] 请在目标网页点击扩展图标，再点击开始延迟。");
         // Opening the toolbar popup grants activeTab. Pin its tab ID so focus
         // changes cannot accidentally select another capture target.
         const tab = await chrome.tabs.get(message.tabId)
           .catch(rethrowAt("[SW-030] 原标签页已关闭或无法访问，请回到直播页重试。"));
-        return start(tab, message.mode);
+        return start(tab, message.mode, signal);
       }); break;
       default: return;
     }
@@ -535,8 +626,11 @@ async function interruptTab(tabId, reason) {
 }
 
 chrome.tabs.onRemoved.addListener(tabId => {
-  void chrome.storage.session.get("cropPicker").then(({ cropPicker: picker }) => {
-    if (picker?.pickerTabId === tabId || picker?.tabId === tabId) return chrome.storage.session.remove("cropPicker");
+  if (startingAV && [startingAV.state.tabId, startingAV.state.viewerTabId].includes(tabId)) startup?.abort();
+  if (openingState?.tabId === tabId) startup?.abort();
+  void enqueue(async () => {
+    const { cropPicker: picker } = await chrome.storage.session.get("cropPicker");
+    if (picker?.pickerTabId === tabId || picker?.tabId === tabId) await clearCrop(picker.key);
   }).catch(() => {});
   void enqueue(() => interruptTab(tabId, "[SW-019] 采集标签页或延迟播放页已关闭，资源已释放，网页恢复原声。请重新启动。" )).catch(console.error);
 });

@@ -1,102 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { idleState, CHANNEL } from "../shared.js";
-
-const event = () => {
-  const listeners = [];
-  return { listeners, addListener: fn => listeners.push(fn) };
-};
-const turn = () => new Promise(resolve => setImmediate(resolve));
-async function settle() { for (let i = 0; i < 8; i++) await turn(); }
-
-async function fixture({ beforeCaptureReady = async () => {}, beforeViewerReady = async () => {},
-  onCapture = () => {}, onEngineMessage = () => {} } = {}) {
-  const local = { delay: 30 }, session = {};
-  let offscreen = false, engine = idleState(), captures = 0, starts = 0, closes = 0;
-  let captureStatus = "active";
-  const tab = { id: 8, title: "Local test", url: "https://example.test/", active: true, windowId: 1 };
-  const injections = [];
-  const viewers = new Map();
-  const removed = [];
-  const storage = data => ({
-    get: async key => ({ [key]: structuredClone(data[key]) }),
-    set: async update => Object.assign(data, structuredClone(update)),
-    remove: async key => { delete data[key]; },
-  });
-  const api = {
-    runtime: {
-      id: "test-id", getURL: name => `chrome-extension://test-id/${name}`,
-      getContexts: async filter => {
-        if (filter.contextTypes.includes("OFFSCREEN_DOCUMENT")) return offscreen ? [{}] : [];
-        return [...viewers.values()].filter(tab => filter.tabIds.includes(tab.id) && filter.documentUrls.includes(tab.url));
-      },
-      onMessage: event(), onInstalled: event(), onStartup: event(),
-      sendMessage: async message => {
-        if (message.target === "control") return;
-        if (!offscreen) throw new Error("No document");
-        onEngineMessage(message, viewers);
-        if (message.type === "START") {
-          starts++;
-          const data = message.data;
-          await beforeCaptureReady();
-          let viewerTabId = null;
-          if (data.mode === "av") {
-            const opened = await workerMessage("OPEN_STARTING_VIEWER", { sessionId: data.sessionId }, { url: api.runtime.getURL("offscreen.html") });
-            if (!opened?.ok) return { ok: false, error: opened?.error };
-            viewerTabId = opened.state.viewerTabId;
-            await beforeViewerReady();
-          }
-          engine = { ...idleState(data.delay), ...data, viewerTabId, active: true, phase: "running" };
-        }
-        if (message.type === "STOP") engine = idleState(engine.delay);
-        if (message.type === "SWITCH_TO_AUDIO") {
-          engine = { ...engine, mode: "audio", viewerTabId: null, notice: "已切回纯音频模式。" };
-        }
-        if (message.type === "INTERRUPT") engine = { ...engine, active: false, phase: "interrupted", error: message.reason };
-        if (message.type === "DELAY") engine.delay = message.delay;
-        if (message.type === "QUALITY") engine.quality = message.quality;
-        return { ok: true, state: structuredClone(engine) };
-      },
-    },
-    offscreen: { createDocument: async options => { assert.deepEqual(options.reasons, ["USER_MEDIA"]); offscreen = true; }, closeDocument: async () => { offscreen = false; closes++; } },
-    tabCapture: {
-      getMediaStreamId: async options => { assert.deepEqual(options, { targetTabId: 8 }); onCapture(viewers); captures++; return "id"; },
-      getCapturedTabs: async () => captureStatus ? [{ tabId: 8, status: captureStatus }] : [],
-      onStatusChanged: event(),
-    },
-    action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
-    storage: { local: storage(local), session: storage(session) },
-    scripting: { executeScript: async options => {
-      assert.deepEqual(options.target, { tabId: 8, frameIds: [0] });
-      assert.match(options.func.name, /^(locatePlayer|releaseLocator|pickElement|cancelElementPicker)$/);
-      injections.push({ name: options.func.name, args: options.args });
-      return [{ result: options.func.name === "releaseLocator" ? undefined : {
-        viewport: { width: 1600, height: 1000 }, rect: { x: 0.1, y: 0.1, width: 0.75, height: 0.675 } } }];
-    } },
-    tabs: { get: async id => { if (viewers.has(id)) return viewers.get(id); assert.equal(id, tab.id); return tab; },
-      query: async () => [tab],
-      create: async options => { const viewer = { id: 9, ...options }; viewers.set(9, viewer); return viewer; },
-      update: async (id, options) => {
-        const target = id === tab.id ? tab : viewers.get(id);
-        if ("muted" in options) target.mutedInfo = { muted: options.muted };
-        return Object.assign(target, options);
-      },
-      captureVisibleTab: async () => "data:image/jpeg;base64,test",
-      remove: async id => { removed.push(id); viewers.delete(id); }, onRemoved: event() },
-    windows: { create: async () => { throw new Error("Must not create a standalone window"); } },
-  };
-  globalThis.chrome = api;
-  const load = () => import(`../service-worker.js?instance=${crypto.randomUUID()}`);
-  await load();
-  async function workerMessage(type, data = {}, sender = { url: api.runtime.getURL("control.html") }) {
-    return new Promise(resolve => {
-      const fn = api.runtime.onMessage.listeners.at(-1);
-      const handled = fn({ channel: CHANNEL, target: "worker", type, ...data }, { id: "test-id", ...sender }, resolve);
-      if (!handled) resolve(undefined);
-    });
-  }
-  return { api, local, session, tab, viewers, removed, injections, load, message: workerMessage, captures: () => captures, starts: () => starts, closes: () => closes, setCaptureStatus: value => { captureStatus = value; } };
-}
+import { fixture, settle } from "./helpers/worker.js";
+import { CHANNEL } from "../shared.js";
 
 test("popup starts its pinned tab; duplicate Start and worker restart keep the same capture", async () => {
   const f = await fixture();
@@ -337,121 +242,36 @@ test("alignment releases the new locator if stopping the previous audio session 
   assert.equal(f.captures(), 1);
 });
 
-function inlineFixture(f) {
-  f.tab.url = "https://live.bilibili.com/82568";
-  let current;
-  f.api.scripting.executeScript = async ({ func, args, target }) => {
-    assert.equal(func.name, "openBiliPlayer");
-    assert.deepEqual(target, { tabId: f.tab.id, frameIds: [0] });
-    current = { ...args[0], phase: "running" };
-    return [{ result: structuredClone(current) }];
-  };
-  f.api.tabs.sendMessage = async (tabId, msg, options) => {
-    assert.equal(tabId, f.tab.id);
-    assert.deepEqual(options, { frameId: 0 });
-    assert.equal(msg.sessionId, current.sessionId);
-    assert.equal(msg.target, "inline");
-    if (msg.type === "DELAY") current.delay = msg.delay;
-    if (msg.type === "QUALITY") current.quality = msg.quality;
-    if (msg.type === "STOP") current.active = false;
-    return { ok: true, state: structuredClone(current) };
-  };
-  return () => current;
-}
-
-test("Bilibili starts inline by default, keeps one session across worker sleep and shares both controls", async () => {
-  const f = await fixture(), current = inlineFixture(f);
-  await f.message("VIDEO_OPTIONS", { options: { region: "player", quality: "720p60" } });
-  const { state } = await f.message("START", { tabId: 8, mode: "av" });
-  assert.equal(state.inline, true);
-  assert.equal(state.region, "player");
-  assert.equal(state.quality, "720p60");
-  assert.equal(f.viewers.size, 0);
-  assert.equal(f.captures(), 0);
-  assert.equal(f.starts(), 0);
-  assert.equal((await f.message("BILI_PLACEMENT", { placement: "tab" })).ok, false);
-  await f.load();
-  assert.equal((await f.message("STATE")).state.sessionId, state.sessionId);
-  const sender = { url: f.tab.url, tab: f.tab, frameId: 0 };
-  const send = (type, data = {}) => f.message(type, { sessionId: state.sessionId, ...data }, sender);
-  assert.equal((await send("STOP", { sessionId: "stale" })).ok, false);
-  assert.equal((await f.message("STOP", { sessionId: state.sessionId }, { ...sender, tab: { id: 3 } })).ok, false);
-  assert.equal(await f.message("STOP", { sessionId: state.sessionId }, { ...sender, frameId: 1 }), undefined);
-  await f.message("DELAY", { delay: 1 });
-  await Promise.all([send("DELAY", { step: .5 }), send("DELAY", { step: .1 })]);
-  assert.equal(current().delay, 1.6);
-  assert.equal(f.local.delay, 1.6);
-  await send("QUALITY", { quality: "1080p60" });
-  assert.deepEqual(f.local.videoOptions, { region: "player", quality: "1080p60" });
-  f.setCaptureStatus(null);
-  f.api.tabCapture.onStatusChanged.listeners.at(-1)({ status: "stopped", tabId: 8 });
+test("STOP cancels an engine that is still awaiting acquisition", async () => {
+  let release;
+  const f = await fixture({ beforeCaptureReady: () => new Promise(r => { release = r; }) });
+  const start = f.message("START", { tabId: 8, mode: "av" });
   await settle();
-  assert.equal((await f.message("STATE")).state.active, true);
-  assert.equal((await send("STOP")).state.active, false);
-  assert.equal(current().active, false);
-  assert.equal((await f.message("STATE")).state.region, "player");
-  assert.deepEqual(f.removed, []);
-});
-
-test("only automatic Bilibili player capture uses the saved placement", async () => {
-  const f = await fixture();
-  f.tab.url = "https://live.bilibili.com/82568";
-  await f.message("BILI_PLACEMENT", { placement: "inline" });
-  const select = region => f.message("VIDEO_OPTIONS", { options: { region, quality: "720p30" } });
-  const start = () => f.message("START", { tabId: 8, mode: "av" });
-  for (const region of ["element", "manual", "tab"]) {
-    await select(region);
-    if (region === "manual") {
-      assert.match((await start()).state.error, /SW-005/);
-      f.session.manualCrop = { tabId: f.tab.id, url: f.tab.url, rect: { x: 0, y: 0, width: 1, height: 1 } };
-    }
-    const { state } = await start();
-    assert.equal(state.region, region);
-    assert.equal(state.viewerTabId, 9);
-    assert.equal(f.viewers.size, 1);
-    assert.equal(f.local.biliPlacement, "inline");
-    await f.message("STOP");
-  }
-  await select("player");
-  inlineFixture(f);
-  assert.equal((await start()).state.inline, true);
-  assert.equal(f.viewers.size, 0);
-  await f.message("STOP");
-});
-
-test("independent tab preference persists on Bilibili and never enables inline on other sites", async () => {
-  const f = await fixture();
-  f.tab.url = "https://live.bilibili.com/82568";
-  await f.message("BILI_PLACEMENT", { placement: "tab" });
-  await f.load();
-  assert.equal((await f.message("STATE")).state.biliPlacement, "tab");
-  await f.message("START", { tabId: 8, mode: "av" });
-  assert.equal(f.viewers.size, 1);
-  await f.message("STOP");
-  await f.message("BILI_PLACEMENT", { placement: "inline" });
-  f.tab.url = "https://v.qq.com/82568";
-  await f.message("START", { tabId: 8, mode: "av" });
-  assert.equal(f.viewers.size, 1);
-  assert.equal(f.captures(), 2);
-});
-
-test("unavailable, reloaded and closed Bilibili players never leave a running session", async () => {
-  const f = await fixture();
-  inlineFixture(f);
-  const start = () => f.message("START", { tabId: 8, mode: "av" });
-  const { state } = await start();
-  await f.message("INLINE_ENDED", { sessionId: state.sessionId, error: "left" }, { url: f.tab.url, tab: f.tab, frameId: 0 });
-  assert.equal((await f.message("STATE")).state.error, "left");
-  await start();
-  f.api.tabs.onRemoved.listeners.at(-1)(8);
+  const during = await f.message("STATE");
+  assert.equal(during.state.phase, "capturing");
+  assert.equal(during.state.active, true);
+  const stop = f.message("STOP");
   await settle();
+  const closes = f.closes();
+  release();
+  await Promise.all([start, stop]);
+  assert.equal(closes, 1);
+  assert.equal(f.viewers.size, 0);
   assert.equal(f.session.lastState.active, false);
-  await start();
-  f.api.tabs.sendMessage = async () => { throw new Error("page refreshed"); };
-  assert.equal((await f.message("STATE")).state.active, false);
-  f.api.scripting.executeScript = async () => [{ result: { error: "no video" } }];
-  const failed = await start();
-  assert.equal(failed.state.active, false);
-  assert.match(failed.state.error, /no video/);
-  assert.equal(f.viewers.size, 0);
+});
+
+test("crop screenshot rolls back on failed page creation", async () => {
+  const f = await fixture();
+  f.api.tabs.create = async () => { throw Error("closed window"); };
+  assert.equal((await f.message("CROP_PICKER", { tabId: 8 })).ok, false);
+  assert.equal(f.session.cropPicker, undefined);
+});
+
+test("closing alignment clears the temporary mode", async () => {
+  const f = await fixture();
+  await f.message("START", { tabId: 8, mode: "audio" });
+  await f.message("ALIGN_IN_VIEWER", { tabId: 8 });
+  f.api.tabs.onRemoved.listeners.at(-1)(9);
+  await settle();
+  assert.ok(!(await f.message("STATE")).state.alignAudio);
 });

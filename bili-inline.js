@@ -19,10 +19,17 @@ function findSource() {
 
 // Chrome's element tracks can lack sampleRate and channelCount in getSettings.
 // Inspect a single audio frame before configuring AAC, without retaining it.
-async function audioFormat(track) {
+export function captureSource(source) {
+  // Chromium can share the native tracks with srcObject even when the JS
+  // wrappers differ. Only stop tracks owned by this session.
+  if (source.srcObject?.getTracks && source.srcObject?.clone) return source.srcObject.clone();
+  return source.captureStream();
+}
+
+async function audioFormat(track, signal) {
   const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
   try {
-    const { value } = await withTimeout(reader.read(), 4000, r => r.value?.close(), "[BILI-001] 等待原播放器音轨超时。");
+    const { value } = await withTimeout(reader.read(), 4000, r => r.value?.close(), "[BILI-001] 等待原播放器音轨超时。", signal);
     if (!value) throw new Error("[BILI-002] 直播音轨已结束。");
     const { sampleRate, numberOfChannels } = value;
     value.close();
@@ -36,6 +43,9 @@ async function audioFormat(track) {
 // Keep native mute toggles (including Bilibili's initial autoplay mute) intact.
 // Element capture is pre-volume. Only the delayed element should be audible.
 export function routeVolume(source, video) {
+  // An exact zero would suppress the next native slider write of 0 (no
+  // volumechange). This positive double rounds to exact zero in float PCM.
+  const silent = Number.MIN_VALUE;
   let volume = source.volume;
   // Bilibili's slider reads the source volume on every hover. Project the
   // actual output level onto its existing track without replacing its handlers.
@@ -43,9 +53,9 @@ export function routeVolume(source, video) {
   const meter = doc?.createElement("style");
   if (meter) doc.head.append(meter);
   const sync = () => {
-    if (source.volume > 0) {
+    if (source.volume !== silent) {
       volume = source.volume;
-      source.volume = 0;
+      if (volume) source.volume = silent;
     }
     video.volume = volume;
     video.muted = source.muted;
@@ -66,7 +76,7 @@ export function routeVolume(source, video) {
     source.removeEventListener("volumechange", sync);
     meter?.remove();
     video.muted = true;
-    if (source.volume === 0) source.volume = volume;
+    if (source.volume === silent) source.volume = volume;
   };
 }
 
@@ -79,6 +89,7 @@ export async function startBiliPlayer(initial) {
   if (!source?.captureStream) return { error: "[BILI-005] 未找到正在播放的 B 站直播，请先播放或选择独立标签页。" };
   const state = { ...initial, bufferRemaining: initial.delay };
   let controls, active, timer, waitingSince, starting = true;
+  let paused = false;
   const message = (type, data = {}) => chrome.runtime.sendMessage({
     channel: CHANNEL, target: "worker", sessionId: state.sessionId, type, ...data,
   });
@@ -98,7 +109,7 @@ export async function startBiliPlayer(initial) {
     media.danmaku?.close(replacing);
     media.playback?.close();
     media.restore?.();
-    media.picture.layer.remove();
+    media.picture?.layer.remove();
     media.stream?.getTracks().forEach(track => track.stop());
     void media.encoder?.close();
   }
@@ -108,6 +119,7 @@ export async function startBiliPlayer(initial) {
     state.phase = error ? "interrupted" : "idle";
     state.error = error;
     current = null;
+    if (globalThis.__liveAudioSyncSession === state.sessionId) delete globalThis.__liveAudioSyncSession;
     clearInterval(timer);
     window.removeEventListener("pagehide", leave);
     if (chrome.runtime.id) chrome.runtime.onMessage.removeListener(receive);
@@ -117,16 +129,21 @@ export async function startBiliPlayer(initial) {
   }
   const leave = () => stop("[BILI-006] 直播页面已离开，请重新开始延迟。");
 
-  function quality(key) {
-    if (!Object.hasOwn(VIDEO_PRESETS, key)) throw new Error("[BILI-007] 不支持此画质。");
+  function applyQuality(media, key) {
     const preset = VIDEO_PRESETS[key], budget = queueBudget(preset.bitrate);
-    if (active?.encoder) {
-      active.encoder.preset = preset;
-      active.encoder.maxBytes = Math.max(active.encoder.maxBytes, budget.pending);
-      active.playback.maxQueuedBytes = Math.max(active.playback.maxQueuedBytes, budget.playback);
-    }
+    media.encoder.maxBytes = Math.max(media.encoder.maxBytes, budget.pending);
+    media.playback.maxQueuedBytes = Math.max(media.playback.maxQueuedBytes, budget.playback);
     update({ quality: key, videoBitrate: preset.bitrate, targetFps: preset.fps });
   }
+
+  async function changeQuality(key) {
+    const media = active;
+    if (!media?.encoder || media.waiting || !Object.hasOwn(VIDEO_PRESETS, key)) throw new Error("[BILI-007] 暂时无法切换画质，请等待画面就绪。");
+    await media.encoder.switchPreset(VIDEO_PRESETS[key]);
+    if (active !== media || media.waiting) throw new Error("[BILI-014] 直播已切换，请重试。");
+    applyQuality(media, key);
+  }
+
   function receive(request, sender, respond) {
     if (sender.id !== chrome.runtime.id || request?.channel !== CHANNEL ||
         request.target !== "inline" || request.sessionId !== state.sessionId) return;
@@ -134,7 +151,10 @@ export async function startBiliPlayer(initial) {
       switch (request.type) {
         case "STATE": break;
         case "STOP": stop(); break;
-        case "QUALITY": quality(request.quality); break;
+        case "QUALITY":
+          changeQuality(request.quality).then(() => respond({ ok: true, state }),
+            error => respond({ ok: false, error: error.message }));
+          return true;
         case "DELAY":
           state.delay = normalizeDelay(request.delay);
           active?.playback?.setDelay(state.delay);
@@ -147,8 +167,14 @@ export async function startBiliPlayer(initial) {
   }
   async function command(type, data) {
     try {
+      if (type === "STOP") {
+        stop();
+        await message("INLINE_STOPPED");
+        return;
+      }
       if (type === "PLAY") {
-        if (active?.playback?.userPaused) return active.playback.setUserPaused(false);
+        if (active?.waiting) return;
+        if (paused) { paused = false; return active?.playback?.setUserPaused(false); }
         return await active?.playback?.play(true);
       }
       const reply = await message(type, data);
@@ -159,19 +185,33 @@ export async function startBiliPlayer(initial) {
     }
   }
 
-  async function connect(input) {
-    const toggle = () => playback.setUserPaused(!playback.userPaused);
-    const picture = createPicture(input, toggle);
-    const media = active = { input, picture, events: new AbortController(), lastFragment: performance.now() };
+  // Every asynchronous stage belongs to exactly one connection. The
+  // rejection path must obey the same ownership rule as the success path.
+  function connect(input, replacing = false) {
+    const media = active = { input, events: new AbortController(), lastFragment: performance.now(), opening: true };
+    const toggle = () => {
+      if (media !== active || media.waiting || !media.playback) return;
+      paused = !paused;
+      media.playback.setUserPaused(paused);
+    };
+    media.picture = createPicture(input, toggle);
+    return openMedia(media, toggle).catch(error => {
+      if (active !== media || media.events.signal.aborted) return;
+      stop(errorText(error, replacing ? "[BILI-011] 无法重新连接直播。" : "[BILI-013] 当前直播无法原位播放，请选择独立标签页。"));
+    });
+  }
+
+  async function openMedia(media, toggle) {
+    const { input, picture } = media;
     const { video } = picture;
     const fail = error => {
       if (active !== media || media.waiting) return;
       if (input.paused || !input.isConnected || media.stream?.getTracks().some(t => t.readyState === "ended")) reconnect();
       else stop(errorText(error, "[BILI-009] 原位播放失败，请尝试独立标签页。"));
     };
-    update({ phase: "capturing", notice: "等待直播画面…", userPaused: false, blocked: false, pauseRemaining: 0, bufferRemaining: state.delay,
+    update({ phase: "capturing", notice: "等待直播画面…", userPaused: paused, blocked: false, pauseRemaining: 0, bufferRemaining: state.delay,
       outputFps: null, sourceWidth: input.videoWidth, sourceHeight: input.videoHeight });
-    media.stream = input.captureStream();
+    media.stream = captureSource(input);
     const [audio] = media.stream.getAudioTracks(), [track] = media.stream.getVideoTracks();
     if (!audio || !track) throw new Error("[BILI-010] 直播缺少可用的音轨或视频轨，请选择独立标签页。");
     media.restore = routeVolume(input, video);
@@ -181,6 +221,12 @@ export async function startBiliPlayer(initial) {
     let sequence = 0, sampleTime = 0, frames = 0, bytes = 0, reportAt = 0;
     let beganAt = 0, waits = 0, lastFrameAt = 0, longestGap = 0;
     const signal = media.events.signal;
+    const originalStream = input.srcObject;
+    if (originalStream?.getTracks && originalStream?.clone) {
+      for (const t of originalStream.getTracks()) t.addEventListener("ended", reconnect, { signal });
+      for (const event of ["addtrack", "removetrack"]) originalStream.addEventListener(event, reconnect, { signal });
+      media.originalStream = originalStream;
+    }
     video.addEventListener("playing", () => { beganAt ||= performance.now(); }, { signal });
     video.addEventListener("waiting", () => {
       if (beganAt && !video.seeking && !video.paused) waits++;
@@ -196,7 +242,7 @@ export async function startBiliPlayer(initial) {
     const playback = media.playback = new AVPlayback(video, {
       onError: fail,
       onStatus(status) {
-        if (active !== media) return;
+        if (active !== media || signal.aborted) return;
         const now = performance.now();
         const stats = video.getVideoPlaybackQuality();
         const count = stats.totalVideoFrames - stats.droppedVideoFrames;
@@ -220,8 +266,9 @@ export async function startBiliPlayer(initial) {
           outputWidth: video.videoWidth, outputHeight: video.videoHeight });
       },
     });
+    if (paused) playback.setUserPaused(true);
     media.danmaku = delayDanmaku(input, playback);
-    const [rate, channels] = await audioFormat(audio);
+    const [rate, channels] = await audioFormat(audio, signal);
     if (active !== media || media.waiting) return;
     const preset = VIDEO_PRESETS[state.quality];
     await playback.configure(videoMime(preset), state.delay);
@@ -229,10 +276,15 @@ export async function startBiliPlayer(initial) {
     const start = media.lastFragment = performance.now();
     const encoder = media.encoder = new AVEncoder({
       preset, geometry: null, elementCapture: true, maxBytes: queueBudget(preset.bitrate).pending,
-      onFormat: format => Object.assign(state, format, { acceleration: encoder.acceleration, warmupMs: encoder.warmupMs }),
+      onFormat: format => {
+        if (active === media && !signal.aborted) Object.assign(state, format, {
+          sourceWidth: input.videoWidth, sourceHeight: input.videoHeight,
+          acceleration: encoder.acceleration, warmupMs: encoder.warmupMs,
+        });
+      },
       onClock: origin => { playback.origin = origin; },
       onBytes(chunk, mime) {
-        if (active !== media) return;
+        if (active !== media || signal.aborted) return;
         media.lastFragment = performance.now();
         bytes += chunk.byteLength;
         state.encodedMbps = bytes * 8 / 1000 / Math.max(100, media.lastFragment - start);
@@ -240,8 +292,11 @@ export async function startBiliPlayer(initial) {
       },
       onError: fail,
     });
-    quality(state.quality);
+    applyQuality(media, state.quality);
     await encoder.start(track, audio, rate, channels);
+    if (signal.aborted) return;
+    media.lastFragment = performance.now();
+    media.opening = false;
   }
 
   // A native pause, line switch or video replacement can end both captured
@@ -252,12 +307,11 @@ export async function startBiliPlayer(initial) {
     // live player resumes. Exposing the live frame here would spoil the delay.
     active.waiting = true;
     active.events.abort();
-    active.playback.held = true;
-    active.picture.video.pause();
+    active.playback.hold();
     void active.encoder?.close();
     active.stream.getTracks().forEach(track => track.stop());
     waitingSince = performance.now();
-    update({ phase: "interrupted", notice: "等待直播继续", userPaused: false, blocked: false, bufferRemaining: 0, pauseRemaining: 0 });
+    update({ phase: "interrupted", notice: "等待直播继续", userPaused: paused, blocked: false, bufferRemaining: 0, pauseRemaining: 0 });
   }
   function check() {
     if (!chrome.runtime.id || !controls.host.isConnected || !isBiliRoom(location.href)) return leave();
@@ -267,22 +321,27 @@ export async function startBiliPlayer(initial) {
       const next = findSource();
       if (next) {
         release(true);
-        void connect(next).catch(error => stop(errorText(error, "[BILI-011] 无法重新连接直播。")));
+        try { void connect(next, true); }
+        catch (error) { stop(errorText(error, "[BILI-015] 无法重建播放图层。")); }
       } else if (now - waitingSince > 20000 && (!active.input.isConnected || !active.input.paused)) leave();
       return;
     }
-    if (!active.input.isConnected || !active.picture.layer.isConnected) return reconnect();
-    if (now - active.lastFragment > 15000) stop("[BILI-012] 长时间没有收到直播音画，已恢复原播放。");
+    if (!active.input.isConnected || !active.picture.layer.isConnected ||
+        (active.originalStream && active.input.srcObject !== active.originalStream)) return reconnect();
+    if (now - active.lastFragment > (active.opening ? 25000 : 15000)) stop("[BILI-012] 长时间没有收到直播音画，已恢复原播放。");
   }
 
   try {
     current = state;
+    globalThis.__liveAudioSyncSession = state.sessionId;
     chrome.runtime.onMessage.addListener(receive);
     window.addEventListener("pagehide", leave);
     controls = createControls(source, command);
-    await connect(source);
-    if (state.active) timer = setInterval(check, 500);
-  } catch (error) { stop(errorText(error, "[BILI-013] 当前直播无法原位播放，请选择独立标签页。")); }
+    timer = setInterval(check, 500);
+    // Return control to the worker as soon as STOP is routable. Loading,
+    // warm-up and buffering must never monopolize its mutation queue.
+    void connect(source);
+  } catch (error) { stop(errorText(error, "[BILI-016] 无法创建原位播放器。")); }
   starting = false;
   return state;
 }

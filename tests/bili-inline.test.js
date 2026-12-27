@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { isBiliRoom, biliPlacement } from "../bili-room.js";
 import { TimedComments } from "../bili-danmaku.js";
-import { routeVolume } from "../bili-inline.js";
+import { routeVolume, captureSource } from "../bili-inline.js";
 
 test("placement applies only to Bilibili live rooms and event pages", () => {
   for (const path of ["/82568?live_from=1", "/blanc/8", "/blackboard/era/abc.html"]) {
@@ -21,7 +21,7 @@ test("placement applies only to Bilibili live rooms and event pages", () => {
 test("the delayed output follows the native mute switch and volume, then releases the source", () => {
   const source = Object.assign(new EventTarget(), { muted: true, volume: .85 }), video = {};
   const restore = routeVolume(source, video);
-  assert.equal(source.volume, 0);
+  assert.equal(Math.fround(source.volume), 0);
   assert.deepEqual(video, { muted: true, volume: .85 });
   source.muted = false;
   source.dispatchEvent(new Event("volumechange"));
@@ -30,7 +30,7 @@ test("the delayed output follows the native mute switch and volume, then release
   source.dispatchEvent(new Event("volumechange"));
   source.dispatchEvent(new Event("volumechange"));
   assert.equal(video.volume, .43);
-  assert.equal(source.volume, 0);
+  assert.equal(Math.fround(source.volume), 0);
   restore();
   source.dispatchEvent(new Event("volumechange"));
   assert.equal(video.muted, true);
@@ -55,4 +55,29 @@ test("comment timing follows media position through buffering, delay increases a
   for (let i = 0; i < 20000; i++) comments.add(i, i);
   assert.ok(comments.queue.length <= 3000);
   assert.equal(comments.queue.at(-1).value, 19999);
+});
+
+test("native volume zero is distinct from the extension's silent output and survives stop", () => {
+  const source = Object.assign(new EventTarget(), { volume: .6, muted: false }), video = {};
+  const restore = routeVolume(source, video);
+  source.volume = 0;
+  source.dispatchEvent(new Event("volumechange"));
+  assert.equal(video.volume, 0);
+  restore();
+  assert.equal(source.volume, 0);
+});
+
+test("MediaStream input owns its original tracks across a stop", t => {
+  const original = globalThis.MediaStream;
+  t.after(() => { globalThis.MediaStream = original; });
+  globalThis.MediaStream = class {
+    track = { readyState: "live", stop() { this.readyState = "ended"; } };
+    clone() { return new MediaStream(); }
+    getTracks() { return [this.track]; }
+  };
+  const srcObject = new MediaStream();
+  const stream = captureSource({ srcObject, captureStream: () => srcObject });
+  stream.getTracks().forEach(track => track.stop());
+  assert.equal(stream.track.readyState, "ended");
+  assert.equal(srcObject.track.readyState, "live");
 });
