@@ -1,5 +1,7 @@
+import { installControls } from "./playback-ui.js";
 import { renderError } from "./error-display.js";
 import { CHANNEL, errorText } from "./shared.js";
+installControls();
 const $ = id => document.getElementById(id);
 const key = location.hash.slice(1);
 let data, anchor, rect;
@@ -42,7 +44,7 @@ $("save").addEventListener("click", async () => {
 $("cancel").addEventListener("click", () => void closePage());
 try {
   data = await send("CROP_DATA");
-  $("instruction").textContent = `${data.title || "当前网页"} · 拖动框选视频画面`;
+  $("instruction").textContent = data.title || "当前网页";
   $("image").addEventListener("load", () => { $("preview").style.maxWidth = `${70 * $("image").naturalWidth / $("image").naturalHeight}vh`; }, { once: true });
   $("image").addEventListener("error", () => fail(null, "[CROP-005] 浏览器无法载入框选预览图。"), { once: true });
   $("image").src = data.image;

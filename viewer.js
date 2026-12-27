@@ -1,20 +1,30 @@
+import { bufferLabel, createDelayStrip, installControls, updateProgress } from "./playback-ui.js";
 import { renderError } from "./error-display.js";
 import {
   AV_CHANNEL, CHANNEL, STANDARD_MAX_DELAY,
-  delayRangeMax, delayRangeStep, effectiveDelayRange, errorText, normalizeDelayRange,
+  delayRangeMax, delayRangeStep, effectiveDelayRange, errorText, normalizeDelayRange, setText, setHidden,
 } from "./shared.js";
-import { AVPlayback } from "./av-playback.js";
-import { VIDEO_PRESETS, videoMime } from "./video-options.js";
+import { AVPlayback, freezeFrame } from "./av-playback.js";
 
+installControls();
 const $ = id => document.getElementById(id);
 const sessionId = location.hash.slice(1);
 const channel = new BroadcastChannel(AV_CHANNEL(sessionId));
 let configured = false;
 let lastReport = 0;
 let ended = false;
-let previewing = false;
 let currentDelay = 30;
 let savedRange = "default";
+const video = $("video");
+let rateStart, rateBytes = 0, mbps;
+const metrics = ["缓冲位置差 ", "", "码率 "].map(label => {
+  const item = document.createElement("span");
+  $("detail").append(item);
+  return value => {
+    setHidden(item, value == null);
+    if (value != null) setText(item, label + value);
+  };
+});
 let format = {}, fps = null, sampleTime = performance.now(), sampleFrames = 0;
 const playback = new AVPlayback($("video"), {
   onStatus: state => {
@@ -26,60 +36,97 @@ const playback = new AVPlayback($("video"), {
       fps = Math.max(0, (displayed - sampleFrames) * 1000 / (now - sampleTime));
       sampleTime = now; sampleFrames = displayed;
     }
-    $("play").hidden = !state.blocked;
-    const buffering = state.bufferRemaining > 0.05;
-    const pausing = state.pauseRemaining > 0.05;
-    $("overlay").hidden = !buffering && !pausing && !state.blocked && state.phase === "running";
-    $("status").textContent = state.notice || (pausing ? `正在增加延迟，约 ${state.pauseRemaining.toFixed(1)} 秒后恢复音画`
-      : buffering ? `正在缓存音画，约 ${state.bufferRemaining.toFixed(1)} 秒后开始播放` : "正在等待音画数据…");
-    const width = $("video").videoWidth || format.width, height = $("video").videoHeight || format.height;
-    $("detail").textContent = `缓冲位置差 ${state.actualDelay?.toFixed(1) ?? "—"} 秒 · 输出 ${width || "—"}×${height || "—"} · 实测 ${fps?.toFixed(1) ?? "—"}fps`;
-    if (now - lastReport > 500) { lastReport = now; channel.postMessage({ type: "STATUS", ...state,
-      outputFps: fps, outputWidth: width, outputHeight: height }); }
+    const { userPaused, blocked, pauseRemaining, bufferRemaining } = state;
+    const left = pauseRemaining || bufferRemaining;
+    const waiting = left > .05;
+    const mode = userPaused ? "paused" : blocked ? "blocked" : waiting ? "capturing" : state.phase;
+    setPhase(mode, ({ running: "播放中", paused: "已暂停", blocked: "等待播放", capturing: "缓冲中", interrupted: "等待恢复" })[mode]);
+    freezeFrame(video, $("freeze"), userPaused);
+    setHidden($("overlay"), mode === "running");
+    setHidden($("play"), !blocked && !userPaused);
+    setHidden($("progress"), mode !== "capturing");
+    setHidden($("status"), mode === "capturing" && waiting);
+    updateIcon("pause", userPaused, userPaused ? "继续播放" : "暂停延迟播放");
+    if (mode !== "running") {
+      setText($("play"), userPaused ? "继续播放" : "播放声音与画面");
+      setText($("status"), userPaused ? "已暂停" : blocked ? "等待播放"
+        : waiting ? bufferLabel(left, pauseRemaining) : mode === "interrupted" ? "正在恢复画面…" : "正在等待直播画面…");
+      if (waiting) updateProgress($("bar"), left, playback.delay);
+    }
+    const width = video.videoWidth || format.width, height = video.videoHeight || format.height;
+    if (!lastReport || now - lastReport > 500) {
+      setHidden($("detail"), !state.bufferedSeconds);
+      metrics[0]((state.actualDelay ?? state.bufferedSeconds).toFixed(1) + " 秒");
+      const size = width && height ? width + " × " + height : "";
+      metrics[1]([size, fps != null ? fps.toFixed(1) + " fps" : ""].filter(Boolean).join(" · ") || null);
+      metrics[2](mbps != null ? mbps.toFixed(2) + " Mbps" : null);
+      lastReport = now;
+      channel.postMessage({ type: "STATUS", ...state, outputFps: fps, outputWidth: width, outputHeight: height });
+    }
   },
-  onError: error => { $("quick-controls").hidden = true; $("overlay").hidden = false; renderError($("status"), error); channel.postMessage({ type: "ERROR", error }); },
+  onError: error => {
+    terminal(error, true);
+    channel.postMessage({ type: "ERROR", error });
+  },
 });
 
-const stepButtons = document.querySelectorAll("button[data-step]");
+function setPhase(mode, label) {
+  const phase = $("phase");
+  if (phase.dataset.state !== mode) phase.dataset.state = mode;
+  setText(phase, label);
+}
+
+function terminal(message, failure = false) {
+  clearInterval(hello);
+  clearTimeout(hideTimer);
+  setPanel(false);
+  freezeFrame(video, $("freeze"), false);
+  $("status").hidden = false;
+  $("quick-controls").hidden = $("progress").hidden = $("play").hidden = true;
+  $("overlay").hidden = false;
+  $("detail").textContent = "";
+  setPhase(failure ? "error" : "idle", failure ? "播放中断" : "已停止");
+  if (failure) renderError($("status"), message);
+  else $("status").textContent = message;
+}
+
+function updateIcon(id, alternate, label) {
+  const button = $(id);
+  if (button.dataset.alternate === String(alternate)) return;
+  button.dataset.alternate = String(alternate);
+  button.setAttribute("aria-label", label);
+  button.title = label + ({ pause: "（空格）", fullscreen: "（F）" }[id] || "");
+  const paths = button.querySelectorAll("path");
+  paths[paths.length - 2].toggleAttribute("hidden", alternate);
+  paths[paths.length - 1].toggleAttribute("hidden", !alternate);
+}
+
+const panel = $("quick-settings");
+const strip = createDelayStrip(document.querySelector(".delay-strip"), send, panel);
 const rangeButtons = document.querySelectorAll(".range-switch button[data-range]");
 chrome.storage.local.get("delayRange").then(({ delayRange }) => {
   savedRange = normalizeDelayRange(delayRange);
-  if (!previewing) showDelay(currentDelay);
+  showDelay(currentDelay);
 }).catch(() => {});
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.delayRange) {
     savedRange = normalizeDelayRange(changes.delayRange.newValue);
-    if (!previewing) showDelay(currentDelay);
+    showDelay(currentDelay);
   }
 });
 
-function applyRangeUI(value) {
-  const range = effectiveDelayRange(savedRange, value);
-  const max = delayRangeMax(range);
-  const slider = $("delay-slider");
-  slider.max = String(max);
-  slider.step = String(delayRangeStep(range));
-  $("range-max-label").textContent = `${max} 秒`;
-  for (const button of rangeButtons) button.setAttribute("aria-pressed", String(button.dataset.range === range));
-  return max;
-}
-
 function showDelay(value) {
   currentDelay = value;
-  const max = applyRangeUI(value);
-  const seconds = value.toFixed(1);
-  $("delay-value").textContent = seconds;
-  $("delay-toggle").setAttribute("aria-label", `目标延迟 ${seconds} 秒，延迟与画质设置`);
-  $("delay-slider").value = value;
-  $("delay-slider").setAttribute("aria-valuetext", `${seconds} 秒`);
-  for (const button of stepButtons) button.disabled = Number(button.dataset.step) < 0 ? value <= 0 : value >= max;
+  const range = effectiveDelayRange(savedRange, value);
+  for (const button of rangeButtons) button.setAttribute("aria-pressed", String(button.dataset.range === range));
+  setText($("range-max-label"), delayRangeMax(range) + " 秒");
+  strip.setRange(delayRangeMax(range), delayRangeStep(range));
+  strip.update(value, format.quality);
 }
 
 function showQuality(quality) {
   format.quality = quality;
-  $("quality").value = quality;
-  const region = ({ tab: "整个标签页", element: "网页组件", manual: "手动区域" })[format.region] || "播放器区域";
-  $("title").textContent = `${format.tabTitle} · ${region} · ${VIDEO_PRESETS[quality].label}`;
+  strip.update(currentDelay, quality);
 }
 
 async function send(type, options) {
@@ -87,10 +134,12 @@ async function send(type, options) {
   try {
     const reply = await chrome.runtime.sendMessage({ channel: CHANNEL, target: "worker", type, sessionId, ...options });
     if (!reply?.ok) throw new Error(reply?.error || "[VIEW-001] 设置未保存，请重试。");
+    if (type === "DELAY" && Number.isFinite(reply.state?.delay)) showDelay(reply.state.delay);
+    if (type === "QUALITY" && reply.state?.quality) showQuality(reply.state.quality);
     return true;
   } catch (error) {
     renderError($("control-error"), errorText(error, "[VIEW-003] 播放页设置未保存。"));
-    if (!previewing) showDelay(playback.delay);
+    showDelay(playback.delay);
     return false;
   }
 }
@@ -105,54 +154,78 @@ for (const button of rangeButtons) button.addEventListener("click", () => {
     showDelay(currentDelay);
   }
 });
-for (const button of stepButtons) button.addEventListener("click", () => {
-  void send("DELAY", { step: Number(button.dataset.step) });
-});
-function setPanel(open) {
-  $("quick-settings").hidden = !open;
-  $("delay-toggle").setAttribute("aria-expanded", String(open));
-  if (open) $("delay-slider").focus();
+function positionPanel() {
+  const controls = $("quick-controls").getBoundingClientRect();
+  const anchor = strip.trigger.getBoundingClientRect();
+  const offset = controls.right - anchor.left - anchor.width / 2 - panel.offsetWidth / 2;
+  panel.style.right = Math.max(8, Math.min(controls.width - panel.offsetWidth - 8, offset)) + "px";
 }
-$("delay-toggle").addEventListener("click", () => setPanel($("quick-settings").hidden));
-document.addEventListener("fullscreenchange", () => {
-  setPanel(false);
-  const container = document.fullscreenElement === $("stage") ? $("stage") : $("viewer-footer");
-  container.append($("quick-controls"));
-});
-document.addEventListener("pointerdown", event => {
-  if (!$("quick-controls").contains(event.target)) setPanel(false);
+function setPanel(open) {
+  if (!open) strip.quality.close();
+  panel.inert = !open;
+  panel.hidden = !open;
+  strip.trigger.setAttribute("aria-expanded", String(open));
+  if (open) {
+    positionPanel();
+    strip.slider.focus({ preventScroll: true });
+  }
+}
+strip.trigger.addEventListener("click", () => setPanel(panel.hidden));
+window.addEventListener("resize", () => { if (!panel.hidden) positionPanel(); });
+for (const type of ["pointerdown", "focusin"]) document.addEventListener(type, event => {
+  if (!panel.hidden && !event.target.closest("#quick-settings, .delay-steps")) setPanel(false);
+  if (type === "pointerdown" && !event.target.closest("#control-error")) $("control-error").hidden = true;
 });
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !$("quick-settings").hidden) {
-    event.preventDefault();
-    setPanel(false);
-    $("delay-toggle").focus();
+  if (event.key !== "Escape" || panel.hidden) return;
+  event.preventDefault();
+  setPanel(false);
+  strip.trigger.focus({ preventScroll: true });
+});
+
+let hideTimer;
+function wake() {
+  if (!document.fullscreenElement) return;
+  $("stage").toggleAttribute("data-awake", true);
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => $("stage").removeAttribute("data-awake"), 2500);
+}
+document.addEventListener("fullscreenchange", () => {
+  setPanel(false);
+  const full = document.fullscreenElement === $("stage");
+  (full ? $("stage") : $("viewer-footer")).append($("quick-controls"));
+  updateIcon("fullscreen", full, full ? "退出全屏" : "全屏");
+  if (full) wake();
+  else {
+    clearTimeout(hideTimer);
+    $("stage").removeAttribute("data-awake");
   }
 });
-$("delay-slider").addEventListener("input", event => {
-  showDelay(event.target.valueAsNumber);
+$("stage").addEventListener("pointermove", wake);
+$("stage").addEventListener("pointerdown", wake);
+$("pause").onclick = () => playback.setUserPaused(!playback.userPaused);
+$("mute").onclick = () => {
+  if (video.volume === 0) { video.volume = 1; video.muted = false; }
+  else video.muted = !video.muted;
+};
+$("volume").oninput = event => {
+  video.volume = event.target.valueAsNumber;
+  video.muted = false;
+};
+video.addEventListener("volumechange", () => {
+  const silent = video.muted || !video.volume;
+  $("volume").value = silent ? 0 : video.volume;
+  $("volume").style.setProperty("--progress", 100 * Number($("volume").value) + "%");
+  updateIcon("mute", silent, silent ? "取消静音" : "静音");
 });
-$("delay-slider").addEventListener("pointerdown", () => { previewing = true; });
-window.addEventListener("pointerup", () => { previewing = false; });
-$("delay-slider").addEventListener("change", event => {
-  previewing = false;
-  void send("DELAY", { delay: event.target.valueAsNumber });
-});
-$("delay-slider").addEventListener("pointercancel", () => {
-  previewing = false;
-  showDelay(playback.delay);
-});
-for (const [key, preset] of Object.entries(VIDEO_PRESETS)) {
-  const option = new Option(preset.label, key);
-  option.disabled = !globalThis.MediaSource?.isTypeSupported(videoMime(preset));
-  $("quality").add(option);
-}
-$("quality").addEventListener("change", async event => {
-  const quality = event.target.value;
-  $("quality").disabled = true;
-  const changed = await send("QUALITY", { quality });
-  $("quality").disabled = false;
-  if (!changed) $("quality").value = format.quality;
+video.ondblclick = () => $("fullscreen").click();
+document.addEventListener("keydown", event => {
+  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      event.target.closest("input,select,button,summary") || $("quick-controls").hidden) return;
+  if (!["Space", "KeyF"].includes(event.code)) return;
+  event.preventDefault();
+  wake();
+  $(event.code === "Space" ? "pause" : "fullscreen").click();
 });
 $("switch-audio").addEventListener("click", async () => {
   $("switch-audio").disabled = true;
@@ -165,12 +238,13 @@ channel.onmessage = async ({ data }) => {
   if (data.type === "CONFIG" && !configured) {
     configured = true;
     format = data;
+    $("title").textContent = $("title").title = document.title = data.tabTitle;
     playback.maxQueuedBytes = Math.max(16 * 1024 * 1024, Math.min(32 * 1024 * 1024, data.maxQueuedBytes || 0));
     clearInterval(hello);
     try {
       showQuality(data.quality);
       showDelay(data.delay);
-      $("align-action-row").hidden = !data.alignAudio;
+      $("switch-audio").hidden = !data.alignAudio;
       await playback.configure(data.mime, data.delay);
       if (playback.closed) return;
       $("quick-controls").hidden = false;
@@ -178,6 +252,14 @@ channel.onmessage = async ({ data }) => {
     } catch (error) { playback.fail(errorText(error, "[VIEW-004] 延迟播放页初始化失败。")); }
   }
   if (data.type === "CHUNK") {
+    const now = performance.now();
+    rateStart ??= now;
+    rateBytes += data.bytes.byteLength;
+    if (now - rateStart >= 2000) {
+      mbps = rateBytes * 8 / (now - rateStart) / 1000;
+      rateBytes = 0;
+      rateStart = now;
+    }
     playback.append(data.bytes, data.sequence, data.mime);
     if (!playback.closed) channel.postMessage({ type: "RECEIVED", sequence: data.sequence });
   }
@@ -185,7 +267,7 @@ channel.onmessage = async ({ data }) => {
   if (data.type === "DELAY") {
     lastReport = 0;
     playback.setDelay(data.delay);
-    if (!previewing) showDelay(data.delay);
+    showDelay(data.delay);
   }
   if (data.type === "QUALITY") {
     playback.maxQueuedBytes = data.maxQueuedBytes;
@@ -196,20 +278,24 @@ channel.onmessage = async ({ data }) => {
     $("quick-controls").hidden = true;
     playback.close();
     channel.postMessage({ type: "RELEASED" });
-    $("overlay").hidden = false;
-    $("play").hidden = true;
-    $("status").textContent = data.handoff ? "正在切回纯音频…" : "已停止音画延迟，网页恢复原声。";
+    if ($("phase").dataset.state !== "error") terminal(data.handoff ? "正在切回纯音频…" : "已停止音画延迟，网页恢复原声。");
   }
 };
 const hello = setInterval(() => channel.postMessage({ type: "HELLO" }), 500);
 channel.postMessage({ type: "HELLO" });
-$("play").addEventListener("click", () => { void playback.play(true); });
+$("play").addEventListener("click", () => {
+  if (playback.userPaused) playback.setUserPaused(false);
+  else void playback.play(true);
+});
 $("fullscreen").addEventListener("click", async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else await $("stage").requestFullscreen(); }
-  catch (error) { $("overlay").hidden = false; renderError($("status"), errorText(error, "[VIEW-002] 无法进入全屏。")); }
+  catch (error) { renderError($("control-error"), errorText(error, "[VIEW-002] 无法进入全屏。")); }
 });
 window.addEventListener("pagehide", () => {
+  ended = true;
+  strip.quality.close();
   clearInterval(hello);
+  clearTimeout(hideTimer);
   playback.close();
   channel.postMessage({ type: "CLOSED" });
   channel.close();

@@ -1,37 +1,68 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Live Audio Sync · 延迟播放</title><link rel="stylesheet" href="viewer.css"><link rel="stylesheet" href="error-display.css"></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Audio Sync · 延迟播放</title>
+  <link rel="stylesheet" href="viewer.css">
+  <link rel="stylesheet" href="error-display.css">
+</head>
 <body>
-  <header><div><strong>Live Audio Sync · 音画延迟</strong><p id="title">正在连接捕获标签页…</p></div><button id="fullscreen">全屏</button></header>
+  <header>
+    <svg class="brand" viewBox="0 0 52 52" aria-hidden="true">
+      <defs><linearGradient id="blue" x2="1" y2="1"><stop stop-color="#468cf5"/><stop offset="1" stop-color="#2454c9"/></linearGradient></defs>
+      <rect width="52" height="52" rx="15" fill="url(#blue)"/>
+      <path d="M13 20c5-8 12 8 20 0s7-2 7-2M13 33c5-8 12 8 20 0s7-2 7-2" stroke="white" fill="none" stroke-width="3.5" stroke-linecap="round"/>
+    </svg>
+    <span id="title">正在连接直播标签页…</span>
+    <div id="detail" hidden></div>
+    <span id="phase">连接中</span>
+  </header>
   <main id="stage">
     <video id="video" playsinline preload="auto"></video>
-    <div id="overlay" role="status"><div id="status">正在准备音画缓冲…</div><button id="play" hidden>播放声音与画面</button></div>
+    <canvas id="freeze" hidden></canvas>
+    <div id="overlay" class="sync-overlay">
+      <div id="status" role="status">准备音画缓冲…</div>
+      <div class="track" id="progress"><span class="fill" id="bar"></span></div>
+      <button id="play" hidden>播放声音与画面</button>
+    </div>
   </main>
   <footer id="viewer-footer">
-    <span id="detail">实际输出尺寸与帧率将在缓冲就绪后显示</span>
-    <div id="quick-controls" hidden>
-      <div class="delay-bar" role="group" aria-label="微调延迟">
-        <button data-step="-0.5" aria-label="减少 0.5 秒">−0.5</button>
-        <button data-step="-0.1" aria-label="减少 0.1 秒">−0.1</button>
-        <button id="delay-toggle" aria-expanded="false" aria-controls="quick-settings" title="延迟与画质"><strong id="delay-value"></strong> 秒</button>
-        <button data-step="0.1" aria-label="增加 0.1 秒">+0.1</button>
-        <button data-step="0.5" aria-label="增加 0.5 秒">+0.5</button>
+    <div id="quick-controls" class="player-bar" hidden>
+      <div class="transport">
+        <button id="pause" class="icon" title="暂停延迟播放（空格）" aria-label="暂停延迟播放">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke-width="4"/><path hidden d="M7 4l12 8-12 8Z" fill="currentColor"/></svg>
+        </button>
+        <button id="mute" class="icon" title="静音" aria-label="静音">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path hidden d="m16 9 6 6m0-6-6 6"/></svg>
+        </button>
+        <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="播放音量">
       </div>
+      <div id="control-error" class="error" role="alert" hidden></div>
+      <div class="delay-strip"></div>
       <div id="quick-settings" hidden>
         <div class="settings-header">
           <label for="delay-slider">目标延迟</label>
-          <div class="range-switch" role="group" aria-label="延迟量程">
-            <button type="button" data-range="default" aria-pressed="true">默认</button>
-            <button type="button" data-range="extended" aria-pressed="false">长延迟</button>
+          <div class="range-switch segmented-switch" role="group" aria-label="延迟量程">
+            <button data-range="default" aria-pressed="true">默认</button>
+            <button data-range="extended" aria-pressed="false">长延迟</button>
           </div>
         </div>
         <input id="delay-slider" type="range" min="0" max="60" step="0.1">
         <div class="range-ends" aria-hidden="true"><span>0 秒</span><span id="range-max-label">60 秒</span></div>
-        <div class="quality-row"><label for="quality">画质</label><select id="quality"></select></div>
-        <div id="align-action-row" class="mode-action-row" hidden><button type="button" id="switch-audio">对齐完成，切回纯音频</button></div>
+        <div class="quality-row">
+          <label id="quality-label" for="quality">画质</label>
+          <div class="picker">
+            <button type="button" id="quality" aria-labelledby="quality-label"></button>
+          </div>
+        </div>
       </div>
-      <div id="control-error" role="alert" hidden></div>
+      <button id="switch-audio" hidden>切回纯音频</button>
+      <button id="fullscreen" class="icon" title="全屏（F）" aria-label="全屏">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><path hidden d="M9 4v5H4m11-5v5h5m0 6h-5v5m-6 0v-5H4"/></svg>
+      </button>
     </div>
   </footer>
   <script type="module" src="viewer.js"></script>
-</body></html>
+</body>
+</html>

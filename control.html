@@ -18,12 +18,11 @@
         <rect width="52" height="52" rx="15" fill="url(#logo-blue)"/>
         <path d="M13 20c5-8 12 8 20 0s7-2 7-2M13 33c5-8 12 8 20 0s7-2 7-2" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/>
       </svg>
-      <div><h1>Live Audio Sync</h1><p>直播音画同步</p></div>
+      <h1>Live Audio Sync</h1>
       <a id="update-link" href="https://github.com/Aurxs/BilibiliLiveDelay/releases/latest" target="_blank" rel="noopener noreferrer" hidden>更新插件</a>
     </header>
     <section class="card target">
-      <span class="eyebrow">捕获标签页</span>
-      <p id="tab-title" class="tab-title">尚未选择</p>
+      <p id="tab-title" class="tab-title" aria-label="捕获标签页">尚未选择</p>
       <div class="status-line" role="status" aria-live="polite">
         <span id="status-dot" class="dot"></span><span id="status-label">未启动</span>
       </div>
@@ -38,8 +37,14 @@
     </div>
     <section id="video-settings" class="card" aria-label="音画采集设置" hidden>
       <div class="video-fields">
-        <label id="region-field">采集范围<select id="region"><option value="player">自动识别播放器</option><option value="element">点选网页组件</option><option value="manual">手动框选</option><option value="tab">整个标签页</option></select></label>
-        <label>目标画质<select id="quality"><option value="720p30">720p / 30fps</option><option value="720p60">720p / 60fps</option><option value="1080p30">1080p / 30fps</option><option value="1080p60">1080p / 60fps</option></select></label>
+        <div id="region-field">
+          <label id="region-label" for="region">采集范围</label>
+          <div class="picker" data-prefer-below><button type="button" id="region" aria-labelledby="region-label"></button></div>
+        </div>
+        <div>
+          <label id="quality-label" for="quality">目标画质</label>
+          <div class="picker" data-prefer-below><button type="button" id="quality" aria-labelledby="quality-label"></button></div>
+        </div>
       </div>
       <div id="bili-field" class="mode-row" hidden>
         <span>播放位置</span>
@@ -48,33 +53,31 @@
           <button type="button" data-placement="tab" aria-pressed="false">独立标签页</button>
         </div>
       </div>
-      <button id="pick-region" class="text-button" hidden>框选当前网页的视频区域</button>
+      <button id="pick-region" class="text-button" hidden>框选区域</button>
       <p id="video-format" class="footnote" hidden></p>
     </section>
     <section class="card delay-card" aria-label="延迟设置">
       <div class="delay-header">
         <label for="delay-slider">目标延迟</label>
         <div class="range-switch segmented-switch" role="group" aria-label="延迟量程">
-          <button type="button" data-range="default" aria-pressed="true">默认</button>
-          <button type="button" data-range="extended" aria-pressed="false">长延迟</button>
+          <button type="button" data-range="default" title="0 至 60 秒" aria-pressed="true">默认</button>
+          <button type="button" data-range="extended" title="0 至 150 秒" aria-pressed="false">长延迟</button>
         </div>
       </div>
       <div class="readout"><input id="delay-value" type="text" inputmode="decimal" value="30.0" aria-label="目标延迟数值，单位秒"><span>秒</span></div>
       <input id="delay-slider" type="range" min="0" max="60" step="0.1" value="30" aria-label="目标延迟，单位秒">
-      <div class="range-labels"><span>0 秒</span><span id="range-max-label">60 秒</span></div>
       <div class="fine-controls">
         <button type="button" data-step="-0.5">−0.5s</button>
         <button type="button" data-step="-0.1">−0.1s</button>
         <button type="button" data-step="0.1">+0.1s</button>
         <button type="button" data-step="0.5">+0.5s</button>
       </div>
-      <p id="long-delay-hint" class="footnote hint" hidden>超过 60 秒建议使用 720p，避免超出浏览器缓存上限。</p>
     </section>
     <div id="error" class="error" role="alert" hidden></div>
-    <button id="reload-extension" class="text-button viewer-link" hidden>原位播放组件已更新，点击重新加载插件</button>
+    <button id="reload-extension" class="text-button viewer-link" hidden>重新加载插件</button>
     <div class="actions"><button id="start" class="primary">开始延迟</button><button id="stop" class="secondary" disabled>停止延迟</button></div>
-    <button id="align-in-viewer" class="text-button viewer-link" hidden>去音画延迟页对齐</button>
-    <button id="switch-audio" class="text-button viewer-link" hidden>对齐完成，切回纯音频</button>
+    <button id="align-in-viewer" class="text-button viewer-link" hidden>打开音画对齐页</button>
+    <button id="switch-audio" class="text-button viewer-link" hidden>切回纯音频</button>
     <button id="open-viewer" class="text-button viewer-link" hidden>显示延迟播放页</button>
   </main>
   <script type="module" src="control.js"></script>

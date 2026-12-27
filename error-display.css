@@ -1,5 +1,11 @@
 .error-details { margin-top: 4px; text-align: start; pointer-events: auto; }
-.error-details summary { cursor: pointer; }
+.error-details summary { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; list-style: none; }
+.error-details summary::-webkit-details-marker { display: none; }
+.error-details summary::before {
+  content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.4px 1.4px 0;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.error-details[open] summary::before { transform: translateY(-1px) rotate(45deg); }
 .error-details pre {
   max-height: 6em;
   overflow: auto;

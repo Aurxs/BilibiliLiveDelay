@@ -8,7 +8,7 @@
   "background": { "service_worker": "service-worker.js", "type": "module" },
   "web_accessible_resources": [{
     "matches": ["https://live.bilibili.com/*"],
-    "resources": ["bili-inline.js", "bili-controls.js", "bili-danmaku.js", "bili-room.js", "shared.js", "av-playback.js",
+    "resources": ["bili-inline.js", "playback-ui.js", "picker.js", "design.css", "bili-controls.js", "bili-danmaku.js", "bili-room.js", "shared.js", "av-playback.js",
       "av-encoder.js", "aac-priming.js", "fragmented-mp4.js", "video-options.js"]
   }],
   "action": {

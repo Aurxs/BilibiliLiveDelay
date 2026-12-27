@@ -1,13 +1,16 @@
+import { bufferLabel, installControls } from "./playback-ui.js";
 import { renderError } from "./error-display.js";
 import {
   CHANNEL, DEFAULT_DELAY, STANDARD_MAX_DELAY,
   delayRangeMax, delayRangeStep, effectiveDelayRange, errorText, idleState, normalizeDelay, normalizeDelayRange,
 } from "./shared.js";
 import { elementPickerStatus } from "./element-picker.js";
-import { videoOptions } from "./video-options.js";
+import { VIDEO_PRESETS, videoOptions } from "./video-options.js";
+import { createPicker } from "./picker.js";
 import { isBiliRoom, biliPlacement } from "./bili-room.js";
 import { checkForUpdate } from "./release-update.js";
 
+installControls();
 const $ = id => document.getElementById(id);
 // In an unpacked install Chrome can serve new popup files while the registered
 // manifest and service worker still describe a previous build.
@@ -20,6 +23,8 @@ const stepButtons = document.querySelectorAll(".fine-controls button[data-step]"
 const labels = { idle: "未启动", capturing: "正在捕获", running: "正常运行", interrupted: "捕获中断", error: "发生错误" };
 let state = idleState();
 let busy = false;
+let opening = false;
+let stopping = false;
 let adjusting = false;
 let editingInput = false;
 let editVersion = 0;
@@ -37,6 +42,12 @@ let selectedTab = null;
 let selectingTab = true;
 let pickerStatus = null;
 let pickerRequest = null;
+let pendingOptions = null;
+const regionPicker = createPicker($("region"), {
+  player: { label: "自动识别播放器" }, element: { label: "点选网页组件" },
+  manual: { label: "手动框选" }, tab: { label: "整个标签页" },
+}, "player", value => saveVideoOption("region", value));
+const qualityPicker = createPicker($("quality"), VIDEO_PRESETS, "720p30", value => saveVideoOption("quality", value));
 chrome.storage.local.get("delayRange").then(({ delayRange }) => {
   savedRange = normalizeDelayRange(delayRange);
   render();
@@ -65,23 +76,20 @@ function render(next = state) {
   const tabTitle = state.active ? state.tabTitle : selectedTab?.title || state.tabTitle;
   $("tab-title").textContent = tabTitle || (selectingTab ? "正在读取当前标签页…" : "尚未选择");
   $("tab-title").title = tabTitle || "";
-  const pausing = state.phase === "running" && state.pauseRemaining > 0.02;
-  $("status-label").textContent = pausing ? "暂停输出 · 正在增加延迟" : labels[state.phase] || "未启动";
-  $("status-dot").className = `dot ${state.phase}`;
-  const buffering = state.bufferRemaining > 0.15;
   const av = state.mode === "av";
-  const detail = state.notice || (state.active
-    ? pausing ? `直播继续缓存，约 ${state.pauseRemaining.toFixed(1)} 秒后自动恢复${av ? "音画" : "声音"}。`
-      : buffering ? `正在填充${av ? "音画" : "音频"}缓冲，预计还需 ${state.bufferRemaining.toFixed(1)} 秒。`
-      : state.transitionRemaining > 0.01 ? "正在切换到已有音频缓冲，不改变播放速度。"
-        : av ? `输出 ${state.outputWidth || state.width || "—"} × ${state.outputHeight || state.height || "—"} · 实测 ${state.outputFps?.toFixed(1) ?? "—"}fps` : ""
-    : "");
+  const left = state.pauseRemaining || state.bufferRemaining;
+  const status = state.userPaused ? "已暂停" : state.blocked ? "等待播放"
+    : state.active && left > .05 ? (av ? bufferLabel(left, state.pauseRemaining) : "音频缓冲 · " + left.toFixed(1) + " 秒")
+    : labels[state.phase] || "未启动";
+  $("status-label").textContent = status;
+  $("status-dot").className = "dot " + state.phase;
+  const detail = state.active && !state.userPaused && state.notice !== status ? state.notice : "";
   $("status-detail").textContent = detail;
   $("status-detail").hidden = !detail;
   if (!adjusting && pendingDelay === null && !delaySending) showDelay(state.delay);
   else applyRangeUI(currentDelay);
-  $("start").disabled = busy || state.active || selectingTab;
-  $("stop").disabled = busy || !state.active;
+  $("start").disabled = busy || stopping || state.active || selectingTab;
+  $("stop").disabled = stopping || (busy && !opening) || !state.active;
   $("delay-slider").disabled = busy;
   $("delay-value").disabled = busy;
   const currentMode = state.mode || "audio";
@@ -92,7 +100,7 @@ function render(next = state) {
   const options = videoOptions(state);
   const range = effectiveDelayRange(savedRange, currentDelay);
   $("video-settings").hidden = !av;
-  const bili = av && isBiliRoom(selectedTab?.url) && (!state.active || state.tabId === selectedTab.id) && !state.alignAudio;
+  const bili = av && isBiliRoom(selectedTab?.url) && (!state.active || state.tabId === selectedTab.id) && !(state.active && state.alignAudio);
   const stale = !state.active && bili && (!inlineRegistered || state.inlineRegion !== "player");
   $("reload-extension").hidden = !stale;
   if (stale) $("start").disabled = true;
@@ -102,9 +110,10 @@ function render(next = state) {
     button.setAttribute("aria-pressed", String(button.dataset.placement === placement));
     button.disabled = busy || state.active || stale;
   }
-  $("quality").value = options.quality;
-  $("region").value = options.region;
-  $("quality").disabled = $("region").disabled = busy || state.active;
+  qualityPicker.setValue((pendingOptions ?? options).quality);
+  regionPicker.setValue((pendingOptions ?? options).region);
+  qualityPicker.setDisabled(!av || busy || state.active);
+  regionPicker.setDisabled(!av || busy || state.active);
   const elementMode = av && options.region === "element";
   if (elementMode && !state.active && selectedTab?.id != null) {
     if (!pickerRequest) {
@@ -120,7 +129,7 @@ function render(next = state) {
     }
   } else { pickerRequest = null; pickerStatus = null; }
   $("pick-region").hidden = !elementMode && options.region !== "manual";
-  let pickLabel = "框选当前网页的视频区域";
+  let pickLabel = "框选区域";
   if (elementMode) {
     pickLabel = pickerStatus?.selected ? "重选组件" : "在网页中点选组件";
     if (pickerStatus?.picking) pickLabel = "取消选择";
@@ -128,18 +137,21 @@ function render(next = state) {
   }
   $("pick-region").textContent = pickLabel;
   $("pick-region").disabled = busy || state.active || selectingTab || (elementMode && !pickerStatus);
-  $("video-format").hidden = !state.active && !(state.phase === "error" && state.captureWidth);
-  $("video-format").textContent = `${state.sourceWidth ? `播放器源 ${state.sourceWidth}×${state.sourceHeight} · ` : ""}`
-    + `${state.cropWidth ? `采集区域 ${state.cropWidth}×${state.cropHeight}` : `网页采集 ${state.captureWidth || "—"}×${state.captureHeight || "—"}`}`
-    + `${state.videoBitrate ? ` · 目标编码 ${(state.videoBitrate / 1_000_000).toFixed(0)}Mbps` : ""}`;
-  if (state.encodedMbps) $("video-format").textContent += ` · 数据平均 ${state.encodedMbps.toFixed(1)}Mbps`;
-  if (state.bufferedSeconds) $("video-format").textContent += ` · 缓冲 ${state.bufferedSeconds.toFixed(1)}秒`;
+  const metrics = [
+    state.sourceWidth && `源 ${state.sourceWidth}×${state.sourceHeight}`,
+    state.cropWidth && !state.inline && `选区 ${state.cropWidth}×${state.cropHeight}`,
+    state.outputWidth && `画布 ${state.outputWidth}×${state.outputHeight}`,
+    state.outputFps && state.outputFps.toFixed(1) + " fps",
+    state.encodedMbps && state.encodedMbps.toFixed(1) + " Mbps",
+    state.bufferedSeconds && "缓冲 " + state.bufferedSeconds.toFixed(1) + " 秒",
+  ].filter(Boolean);
+  $("video-format").hidden = !av || !metrics.length || !state.active;
+  $("video-format").textContent = metrics.join(" · ");
   $("align-in-viewer").hidden = !state.active || av;
   $("align-in-viewer").disabled = busy || selectingTab;
   $("switch-audio").hidden = !state.active || !av || !state.alignAudio;
   $("switch-audio").disabled = busy;
   $("open-viewer").hidden = !state.active || !av || !Number.isInteger(state.viewerTabId);
-  $("long-delay-hint").hidden = !(av && (range === "extended" || currentDelay > STANDARD_MAX_DELAY) && options.quality.startsWith("1080p"));
   for (const button of rangeButtons) button.disabled = busy;
   updateStepButtons(delayRangeMax(range));
   const message = uiError || state.error || refreshError;
@@ -155,7 +167,8 @@ function applyRangeUI(value) {
   const slider = $("delay-slider");
   slider.max = String(max);
   slider.step = String(delayRangeStep(range));
-  $("range-max-label").textContent = `${max} 秒`;
+  slider.style.setProperty("--progress", 100 * value / max + "%");
+  slider.title = `0 至 ${max} 秒`;
   for (const button of rangeButtons) button.setAttribute("aria-pressed", String(button.dataset.range === range));
   return range;
 }
@@ -176,7 +189,16 @@ function showDelay(value) {
 }
 
 async function command(type) {
-  if (busy) return;
+  if (type === "STOP" && opening && !stopping) {
+    stopping = true;
+    render();
+    try { render(await send("STOP")); }
+    catch (error) { uiError = errorText(error, "[UI-010] 未能停止启动中的采集。"); }
+    finally { stopping = false; render(); }
+    return;
+  }
+  if (busy || stopping) return;
+  opening = type === "START" || type === "ALIGN_IN_VIEWER";
   busy = true;
   uiError = "";
   render();
@@ -195,7 +217,7 @@ async function command(type) {
       : type === "ALIGN_IN_VIEWER" || type.endsWith("_PICKER") ? { tabId: selectedTab.id } : {}));
     if (type === "ELEMENT_PICKER") window.close();
   } catch (error) { uiError = errorText(error, "[UI-004] 无法执行面板操作。"); }
-  finally { busy = false; render(); }
+  finally { busy = opening = false; render(); }
 }
 
 async function cancelPendingPick() {
@@ -244,7 +266,7 @@ $("align-in-viewer").addEventListener("click", () => void command("ALIGN_IN_VIEW
 $("switch-audio").addEventListener("click", () => void command("SWITCH_TO_AUDIO"));
 $("open-viewer").addEventListener("click", () => void command("OPEN_VIEWER"));
 $("pick-region").addEventListener("click", () => {
-  if ($("region").value !== "element") return void command("CROP_PICKER");
+  if (state.region !== "element") return void command("CROP_PICKER");
   void command(pickerStatus?.picking ? "CANCEL_ELEMENT_PICKER" : "ELEMENT_PICKER");
 });
 for (const button of placementButtons) button.addEventListener("click", async () => {
@@ -262,17 +284,19 @@ for (const button of placementButtons) button.addEventListener("click", async ()
   }
   finally { busy = false; render(); }
 });
-for (const id of ["quality", "region"]) $(id).addEventListener("change", async () => {
+async function saveVideoOption(id, value) {
   if (busy || state.active) return;
-  const options = { quality: $("quality").value, region: $("region").value };
+  ++editVersion;
+  const options = { ...videoOptions(state), [id]: value };
+  pendingOptions = options;
   busy = true; uiError = ""; render();
   try {
     if (id === "region") await cancelPendingPick();
     render(await send("VIDEO_OPTIONS", { options }));
   }
   catch (error) { uiError = errorText(error, "[UI-006] 采集设置未保存。"); }
-  finally { busy = false; render(); }
-});
+  finally { pendingOptions = null; busy = false; render(); }
+}
 for (const button of modeButtons) button.addEventListener("click", async () => {
   const mode = button.dataset.mode;
   if (busy || state.active || mode === (state.mode || "audio")) return;
