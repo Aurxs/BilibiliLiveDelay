@@ -208,3 +208,44 @@ test("the hardware probe is discarded and the first live frame starts with fresh
   assert.equal(fallback.video, undefined);
   assert.equal(fallback.warmup, null);
 });
+
+test("a rejected quality change leaves the active encoder and timestamps intact", async t => {
+  for (const key of ["VideoEncoder", "VideoFrame", "MediaSource"]) {
+    const original = globalThis[key];
+    t.after(() => { if (original === undefined) delete globalThis[key]; else globalThis[key] = original; });
+  }
+  globalThis.MediaSource = { isTypeSupported: () => true };
+  globalThis.VideoEncoder = { isConfigSupported: async () => ({ supported: false }) };
+  globalThis.VideoFrame = class { close() {} };
+  const old = VIDEO_PRESETS["720p30"];
+  const encoder = new AVEncoder({ preset: old, onFormat() {} });
+  let encoded = 0;
+  const original = { encodeQueueSize: 0, encode() { encoded++; }, close() {} };
+  Object.assign(encoder, { video: original, encodingPreset: old, size: old, videoLead: 0 });
+  encoder.clock.videoTime = value => value;
+  const switching = assert.rejects(encoder.switchPreset(VIDEO_PRESETS["1080p60"]), /ENC-007/);
+  await encoder.encodeVideo({ timestamp: 300000, visibleRect: old });
+  await switching;
+  assert.equal(encoder.video, original);
+  assert.equal(encoder.preset, old);
+  assert.equal(encoder.videoTime, 300000);
+  assert.equal(encoded, 1);
+  const cancelled = assert.rejects(encoder.switchPreset(VIDEO_PRESETS["720p60"]), { name: "AbortError" });
+  await encoder.close();
+  await cancelled;
+});
+
+test("the muxer writes chunks directly into their final fragment, with or without AAC", () => {
+  const samples = [Uint8Array.of(4, 2), Uint8Array.of(3), Uint8Array.of(9, 5, 1)]
+    .map((data, i) => ({ time: i * 1024, key: i !== 1, duration: 1024, data }));
+  for (const hasAudio of [true, false]) {
+    const fragments = items => mediaSegment(8, items.slice(0, 2), hasAudio ? items.slice(2) : []);
+    const writes = [];
+    const output = fragments(samples.map(({ data, ...sample }) => ({
+      ...sample, data: { byteLength: data.byteLength, copyTo(target) { writes.push(target.buffer); target.set(data); } },
+    })));
+    assert.deepEqual(output, fragments(samples));
+    assert.equal(writes.length, hasAudio ? 3 : 2);
+    assert.ok(writes.every(buffer => buffer === output));
+  }
+});

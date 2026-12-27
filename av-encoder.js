@@ -66,13 +66,14 @@ export class AVEncoder {
         try { this.output(type, chunk, meta); } catch (error) { this.onError(errorText(error, `[ENC-013] 无法处理编码输出（${type}）。`)); }
       }
     }, error: error => { if (!this.closed) this.onError(errorText(error, `[ENC-014] 浏览器编码器报错（${type}）。`)); } });
+    this.videoCallbacks = callbacks("video");
     if (this.elementCapture && /Mac/.test(globalThis.navigator?.platform)) {
-      await this.prepareVideo(videoTrack.getSettings(), callbacks("video"));
+      await this.prepareVideo(videoTrack.getSettings(), this.videoCallbacks);
       if (this.closed) return;
     }
     this.audio = new AudioEncoder(callbacks("audio"));
     this.audio.configure(audioConfig);
-    this.video ??= new VideoEncoder(callbacks("video"));
+    this.video ??= new VideoEncoder(this.videoCallbacks);
     this.read(audioTrack, frame => this.encodeAudio(frame), 64);
     this.read(videoTrack, frame => this.encodeVideo(frame), 1);
   }
@@ -103,7 +104,7 @@ export class AVEncoder {
       const black = new Uint8Array(pixels * 1.5).fill(16).fill(128, pixels);
       const frame = new VideoFrame(black, { format: "I420", codedWidth: size.width, codedHeight: size.height, timestamp: 0 });
       try { encoder.encode(frame, { keyFrame: true }); } finally { frame.close(); }
-      await withTimeout(Promise.race([encoder.flush(), failure]), 7000);
+      await withTimeout(Promise.race([encoder.flush(), failure]), 7000, undefined, undefined, this.abort.signal);
       if (this.closed || !description) return;
       this.descriptions.video = new Uint8Array(description);
       this.video = encoder;
@@ -147,6 +148,78 @@ export class AVEncoder {
     this.audio.encode(frame);
   }
 
+  async videoConfig(preset, size) {
+    const config = encoderConfig(preset, size);
+    if (this.acceleration) {
+      const preferred = { ...config, hardwareAcceleration: this.acceleration };
+      if ((await VideoEncoder.isConfigSupported(preferred)).supported) return preferred;
+    }
+    if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("[ENC-007] 此浏览器不支持所选画质的 WebCodecs H.264 编码。");
+    return config;
+  }
+
+  // The caller persists a choice only after a real frame of the new format
+  // has encoded. Unsupported choices leave the running codec untouched.
+  async switchPreset(preset) {
+    if (this.closed || !this.video || this.pendingSwitch) throw new Error("[ENC-016] 编码器尚未就绪，请稍后重试。");
+    if (this.preset === preset) return;
+    if (!globalThis.MediaSource?.isTypeSupported(videoMime(preset))) throw new Error("[ENC-017] 播放器不支持所选画质。");
+    const request = { preset, controller: new AbortController() };
+    const done = new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+    this.pendingSwitch = request;
+    try {
+      await withTimeout(done, 6000, undefined, "[ENC-018] 等待新画质首帧超时，保留原画质。", this.abort.signal);
+    } finally {
+      request.controller.abort();
+      this.pendingSwitch = null;
+    }
+  }
+
+  async trySwitch(request, rect, input, aspect) {
+    const { preset, controller: { signal } } = request;
+    const size = outputSize(rect, preset, aspect);
+    let candidate, committed = false;
+    try {
+      const config = await withTimeout(this.videoConfig(preset, size), 5000, undefined, undefined, signal);
+      signal.throwIfAborted();
+      let sample, fail;
+      const failure = new Promise((_, reject) => { fail = reject; });
+      candidate = new VideoEncoder({
+        output: (chunk, meta) => {
+          if (committed) this.videoCallbacks.output(chunk, meta);
+          else sample = { chunk, meta };
+        },
+        error: error => { if (committed) this.videoCallbacks.error(error); else fail(error); },
+      });
+      candidate.configure(config);
+      candidate.encode(input, { keyFrame: true });
+      await withTimeout(Promise.race([candidate.flush(), failure]), 5000, undefined,
+        "[ENC-019] 新画质首帧编码超时。", signal);
+      if (sample?.chunk.type !== "key" || !sample.meta?.decoderConfig?.description) {
+        throw new Error("[ENC-020] 新画质没有可解码的首帧，保留原画质。");
+      }
+      if (this.encodingPreset) await withTimeout(this.video.flush(), 5000, undefined, undefined, signal);
+      signal.throwIfAborted();
+      if (this.closed) return false;
+      this.video.close();
+      this.video = candidate;
+      this.preset = this.encodingPreset = preset;
+      this.size = size;
+      this.formatKey = this.nextFrame = this.resize = null;
+      this.needsVideoInit = true;
+      committed = true;
+      this.output("video", sample.chunk, sample.meta);
+      request.resolve();
+      return true;
+    } catch (error) {
+      if (committed) throw error;
+      request.reject(error);
+      return false;
+    } finally {
+      if (!committed && candidate && candidate.state !== "closed") candidate.close();
+    }
+  }
+
   async encodeVideo(frame) {
     const captureTime = this.clock.videoTime(frame.timestamp, performance.now() * 1000);
     if (captureTime === null || captureTime < 0 || this.video.encodeQueueSize > 4) return;
@@ -160,16 +233,25 @@ export class AVEncoder {
       this.nextFrame = Math.max(next, time - period * .5) + period;
     }
     const rect = this.geometry ? cropPixels(frame, this.geometry) : frame.visibleRect;
+    const aspect = this.geometry && this.geometry.sourceWidth / this.geometry.sourceHeight;
+    let switched = false;
+    if (this.pendingSwitch) {
+      const input = new VideoFrame(frame, { visibleRect: rect, timestamp: time });
+      try { switched = await this.trySwitch(this.pendingSwitch, rect, input, aspect); }
+      finally { input.close(); }
+      if (this.closed) return;
+    }
     const preset = this.preset;
-    if (this.encodingPreset !== preset) {
-      const size = outputSize(rect, preset, this.geometry && this.geometry.sourceWidth / this.geometry.sourceHeight);
-      let config = encoderConfig(preset, size);
-      if (this.acceleration) {
-        const preferred = { ...config, hardwareAcceleration: this.acceleration };
-        if ((await VideoEncoder.isConfigSupported(preferred)).supported) config = preferred;
-      }
-      if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("[ENC-007] 此浏览器不支持所选画质的 WebCodecs H.264 编码。");
-      // Deliver old callbacks before associating output with the new format.
+    const size = outputSize(rect, preset, aspect);
+    const different = this.size?.width !== size.width || this.size?.height !== size.height;
+    // Verify warm-up dimensions on the very first live frame. Later, wait
+    // out transient sizes during interactive resizes before reconfiguring.
+    if (!different) this.resize = null;
+    else if (this.resize?.width !== size.width || this.resize.height !== size.height) {
+      this.resize = { ...size, since: time };
+    }
+    if (this.encodingPreset !== preset || (different && (this.videoTime < 0 || time - this.resize.since >= 350000))) {
+      const config = await this.videoConfig(preset, size);
       if (!this.closed && this.encodingPreset) await this.video.flush();
       if (this.closed) return;
       this.video.configure(config);
@@ -185,6 +267,7 @@ export class AVEncoder {
       this.onFormat({ ...this.size, cropWidth: rect.width, cropHeight: rect.height,
         captureWidth: frame.codedWidth, captureHeight: frame.codedHeight });
     }
+    if (switched) { this.videoTime = this.keyTime = time; return; }
     const keyFrame = time - this.keyTime >= VIDEO_RATE;
     const input = new VideoFrame(frame, { visibleRect: rect, timestamp: time });
     try { this.video.encode(input, { keyFrame }); } finally { input.close(); }
@@ -222,9 +305,8 @@ export class AVEncoder {
     }
     this.bytes += chunk.byteLength;
     if (this.bytes > this.maxBytes || queue.length >= 800) throw new Error("[ENC-011] 等待音画编码数据超时或积压过多，请重新启动。");
-    const data = new Uint8Array(chunk.byteLength);
-    chunk.copyTo(data);
-    queue.push({ data, time, key: !video || chunk.type === "key", duration: video ? 0 : 1024, format });
+    // Keep bounded immutable chunks until the muxer knows their final offsets.
+    queue.push({ data: chunk, time, key: !video || chunk.type === "key", duration: video ? 0 : 1024, format });
     this.pump();
   }
 
@@ -240,8 +322,8 @@ export class AVEncoder {
     if (cut < 0) return;
     // Very short intervals between switches may contain no AAC packet.
     const pictures = video.splice(0, split), sounds = audio.splice(0, cut);
-    for (const s of pictures) this.bytes -= s.data.length;
-    for (const s of sounds) this.bytes -= s.data.length;
+    for (const s of pictures) this.bytes -= s.data.byteLength;
+    for (const s of sounds) this.bytes -= s.data.byteLength;
     const format = pictures[0].format;
     if (format) this.onBytes(initSegment(format.width, format.height, format.description, this.descriptions.audio, this.rate, this.channels), format.mime);
     this.onBytes(mediaSegment(++this.sequence, pictures, sounds));

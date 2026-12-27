@@ -64,7 +64,7 @@ function trackRun(id, samples, dataOffset) {
   const view = new DataView(entries.buffer);
   samples.forEach((s, i) => {
     view.setUint32(i * 12, s.duration);
-    view.setUint32(i * 12 + 4, s.data.length);
+    view.setUint32(i * 12 + 4, s.data.byteLength);
     view.setUint32(i * 12 + 8, s.key ? 0x02000000 : 0x01010000);
   });
   return box("traf", full("tfhd", 0, 0x020000, u32(id)), decodeTime,
@@ -72,11 +72,33 @@ function trackRun(id, samples, dataOffset) {
 }
 export function mediaSegment(sequence, video, audio) {
   const header = full("mfhd", 0, 0, u32(sequence));
-  const videoBytes = video.reduce((n, s) => n + s.data.length, 0);
+  const videoBytes = video.reduce((n, s) => n + s.data.byteLength, 0);
   const makeHeader = offset => box("moof", header, trackRun(videoId, video, offset),
     ...(audio.length ? [trackRun(audioId, audio, offset + videoBytes)] : []));
-  const offset = makeHeader(0).length + 8;
-  const payload = [...video, ...audio].map(s => s.data);
-  const size = payload.reduce((n, data) => n + data.length, 8);
-  return join([makeHeader(offset), u32(size), text("mdat"), ...payload]).buffer;
+  // trun entries have fixed size. Build each traf once and patch its data
+  // offset after the header length is known. No intermediate sample buffers.
+  const moof = makeHeader(0);
+  const offset = moof.length + 8;
+  const view = new DataView(moof.buffer);
+  let traf = 8 + header.length;
+  for (const dataOffset of [offset, offset + videoBytes]) {
+    if (traf >= moof.length) break;
+    let boxOffset = traf + 8;
+    boxOffset += view.getUint32(boxOffset); // tfhd
+    boxOffset += view.getUint32(boxOffset); // tfdt
+    view.setUint32(boxOffset + 16, dataOffset); // trun.data_offset
+    traf += view.getUint32(traf);
+  }
+  const size = videoBytes + audio.reduce((n, s) => n + s.data.byteLength, 8);
+  const result = new Uint8Array(moof.length + size);
+  result.set(moof);
+  result.set(u32(size), moof.length);
+  result.set(text("mdat"), moof.length + 4);
+  let cursor = offset;
+  for (const samples of [video, audio]) for (const { data } of samples) {
+    if (data.copyTo) data.copyTo(result.subarray(cursor, cursor + data.byteLength));
+    else result.set(data, cursor);
+    cursor += data.byteLength;
+  }
+  return result.buffer;
 }

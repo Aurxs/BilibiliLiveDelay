@@ -51,19 +51,35 @@ export function captureError(error, summary) {
 }
 
 // Late getUserMedia results must be stopped after a timeout/cancellation.
-export function withTimeout(promise, ms, onLateResolve = () => {}, timeoutMessage = "[CORE-002] 操作超时。") {
+export function withTimeout(promise, ms, onLateResolve = () => {}, timeoutMessage = "[CORE-002] 操作超时。", signal) {
   let expired = false;
-  let timer;
+  let timer, cancel;
   return Promise.race([
     Promise.resolve(promise).then(value => {
       if (expired) onLateResolve(value);
       return value;
     }),
     new Promise((_, reject) => {
+      if (signal) {
+        cancel = () => { expired = true; reject(signal.reason); };
+        if (signal.aborted) return cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+      }
       timer = setTimeout(() => {
         expired = true;
         reject(new DOMException(`${timeoutMessage}\n等待上限 ${ms} ms`, "TimeoutError"));
       }, ms);
     }),
-  ]).finally(() => clearTimeout(timer));
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (cancel) signal.removeEventListener("abort", cancel);
+  });
+}
+
+export function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+export function setHidden(node, value) {
+  if (node.hidden !== value) node.hidden = value;
 }

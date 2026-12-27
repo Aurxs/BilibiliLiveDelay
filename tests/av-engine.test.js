@@ -129,3 +129,23 @@ test('handoffToAudio preserves the original capture while disabling video and cl
   assert.equal(events.includes('shadow:close'), false);
   assert.equal(events.includes('shadow:disconnect'), false);
 });
+
+test("CLOSED before READY releases START without waiting for the viewer deadline", async t => {
+  const original = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = original; });
+  globalThis.BroadcastChannel = class {
+    postMessage(message) {
+      const type = ({ CONFIG: "CLOSED", STOP: "RELEASED" })[message.type];
+      if (type) queueMicrotask(() => this.onmessage({ data: { type } }));
+    }
+    close() {}
+  };
+  const track = Object.assign(new EventTarget(), { stop() {}, getSettings: () => ({ sampleRate: 48000, channelCount: 2 }), applyConstraints: async () => {} });
+  const tracks = () => [track];
+  const engine = new AVEngine({ mediaDevices: { getUserMedia: async () =>
+    ({ getTracks: tracks, getVideoTracks: tracks, getAudioTracks: tracks }) }, openViewer: async () => 9 });
+  const pending = engine.start({ sessionId: "start", region: "tab", delay: 3 });
+  const state = await Promise.race([pending, new Promise(r => setImmediate(() => r(null)))]);
+  assert.match(state?.error ?? "", /AV-001/);
+  assert.equal(engine.session, null);
+});

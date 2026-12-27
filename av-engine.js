@@ -1,5 +1,5 @@
 import { AV_CHANNEL, idleState, normalizeDelay, captureError, errorText, withTimeout } from "./shared.js";
-import { VIDEO_PRESETS, videoOptions, captureSize, queueBudget, encoderConfig, videoMime } from "./video-options.js";
+import { VIDEO_PRESETS, videoOptions, captureSize, queueBudget, videoMime } from "./video-options.js";
 import { AVEncoder } from "./av-encoder.js";
 import { DelayGraph } from "./audio-graph.js";
 
@@ -46,8 +46,8 @@ export class AVEngine {
     const config = () => ({ type: "CONFIG", mime: this.state.mime, delay: this.state.delay, tabTitle, quality: this.state.quality,
       region: options.region, alignAudio: this.state.alignAudio, width: this.state.width, height: this.state.height, targetFps: this.state.targetFps, maxQueuedBytes: session.budget.playback });
     this.emit();
-    let ready;
-    const consumerReady = new Promise(resolve => { ready = resolve; });
+    // Closing or failing before READY must unblock the worker's START operation.
+    const consumerReady = new Promise(resolve => { session.finishOpening = resolve; });
     session.channel.onmessage = ({ data }) => {
       if (data.type === "RELEASED") { session.released?.(); return; }
       if (this.session !== session) return;
@@ -56,12 +56,12 @@ export class AVEngine {
         session.inFlightBytes -= session.unacknowledged.get(data.sequence);
         session.unacknowledged.delete(data.sequence);
       }
-      if (data.type === "READY") { session.lastHeartbeat = performance.now(); ready(); }
+      if (data.type === "READY") { session.lastHeartbeat = performance.now(); session.finishOpening(); }
       if (data.type === "STATUS") {
         session.lastHeartbeat = session.reportedAt = performance.now();
-        const { phase, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight } = data;
+        const { phase, userPaused, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight } = data;
         const changed = phase !== this.state.phase || blocked !== this.state.blocked;
-        Object.assign(this.state, { phase, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight });
+        Object.assign(this.state, { phase, userPaused, bufferRemaining, pauseRemaining, actualDelay, clockDelay, bufferedSeconds, notice, blocked, outputFps, outputWidth, outputHeight });
         if (changed) this.emit(); // Status transitions only; no worker heartbeat.
       }
       if (data.type === "ERROR") void this.fail(session, "error", data.error);
@@ -155,7 +155,7 @@ export class AVEngine {
       session.configReady = true;
       session.channel.postMessage(config());
       await withTimeout(consumerReady, 8000, undefined, "[AV-018] 等待延迟播放页确认就绪超时。");
-      if (this.session !== session) return this.snapshot();
+      if (this.session !== session) { await this.cleanupPromise; return this.snapshot(); }
       session.lastFragment = session.recordingAt = performance.now();
       session.encodedBytes = 0;
       await session.encoder.start(videoTrack, audioTrack, sampleRate, channelCount);
@@ -187,13 +187,20 @@ export class AVEngine {
     if (!session?.encoder || !Object.hasOwn(VIDEO_PRESETS, quality)) throw new Error("[AV-009] 当前无法切换到所选画质。");
     if (quality === this.state.quality) return;
     const preset = VIDEO_PRESETS[quality];
-    if (!(await VideoEncoder.isConfigSupported(encoderConfig(preset, preset))).supported) throw new Error("[AV-010] 此设备不支持所选画质。");
+    const previous = session.encoder.preset;
     const videoTrack = session.stream.getVideoTracks()[0];
     const size = captureSize(preset, session.encoder.geometry);
     try { await applyVideoPreset(videoTrack, size, preset.fps); }
     catch (error) { throw new Error(errorText(error, "[AV-011] 当前采集不支持所选画质。")); }
     if (this.session !== session) throw new Error("[AV-012] 播放已结束。");
-    session.encoder.preset = preset;
+    try { await session.encoder.switchPreset(preset); }
+    catch (error) {
+      if (this.session === session) {
+        await applyVideoPreset(videoTrack, captureSize(previous, session.encoder.geometry), previous.fps).catch(() => {});
+      }
+      throw new Error(errorText(error, "[AV-010] 此设备不支持所选画质。"));
+    }
+    if (this.session !== session) return;
     // Older, higher-bitrate fragments can still be waiting at each stage.
     const budget = queueBudget(preset.bitrate);
     session.budget.pending = Math.max(session.budget.pending, budget.pending);
@@ -251,6 +258,7 @@ export class AVEngine {
   }
   async release(session) {
     if (!session) return;
+    session.finishOpening?.();
     clearInterval(session.timer);
     session.listeners.forEach(remove => remove());
     const encoderStopped = session.encoder?.close();
@@ -284,7 +292,7 @@ export class AVEngine {
   async fail(session, phase, error) {
     if (!session || this.session !== session) return;
     this.session = null; // Cancel pending capture/consumer initialization too.
-    this.state = { ...this.state, active: false, phase, error, notice: "", bufferRemaining: 0, pauseRemaining: 0 };
+    this.state = { ...this.state, active: false, alignAudio: false, phase, error, notice: "", bufferRemaining: 0, pauseRemaining: 0 };
     // A viewer CLOSED event can race with the worker's STOP command. Keep the
     // release promise after clearing session so STOP still waits for tracks,
     // encoder and AudioContext cleanup before the document is destroyed.
